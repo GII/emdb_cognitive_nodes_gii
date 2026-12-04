@@ -8,6 +8,10 @@ from rclpy.time import Time
 from core.service_client import ServiceClientAsync
 from core.cognitive_node import CognitiveNode
 from cognitive_nodes.space import PointBasedSpace
+from cognitive_nodes.feature_selection import (
+    FeatureSelectionNotReady,
+    select_features,
+)
 from core.container import Container, consolidate_containers
 from core.utils import class_from_classname
 
@@ -570,6 +574,240 @@ class PNode(CognitiveNode):
         Path(temporary_model.name).unlink()
         
         return name
+
+
+class PNodeFeatureSelection(PNode):
+    """Optional P-Node that selects active features as its confidence changes."""
+
+    def __init__(
+        self,
+        name="pnode",
+        class_name="cognitive_nodes.pnode.PNodeFeatureSelection",
+        feature_selection_trigger=0.5,
+        feature_selection_reselect_up_ratio=1.25,
+        feature_selection_reselect_down_ratio=0.75,
+        feature_selection_restore_ratio=0.1,
+        feature_selection_target_column="confidence",
+        feature_selection_alpha=0.01,
+        feature_selection_validation_split=0.2,
+        feature_selection_error_tolerance=0.1,
+        feature_selection_min_samples=20,
+        feature_selection_model_cache_size=4,
+        feature_selection_features=None,
+        feature_selection_reference_confidence=None,
+        space_parameters=None,
+        **params,
+    ):
+        if not 0.0 <= feature_selection_trigger <= 1.0:
+            raise ValueError("feature_selection_trigger must be between 0 and 1")
+        if not 0.0 <= feature_selection_restore_ratio < 1.0:
+            raise ValueError("feature_selection_restore_ratio must be in [0, 1)")
+        if feature_selection_reselect_up_ratio <= 1.0:
+            raise ValueError(
+                "feature_selection_reselect_up_ratio must be greater than 1"
+            )
+        if not 0.0 < feature_selection_reselect_down_ratio < 1.0:
+            raise ValueError(
+                "feature_selection_reselect_down_ratio must be between 0 and 1"
+            )
+        if not 0.0 < feature_selection_validation_split < 1.0:
+            raise ValueError("feature_selection_validation_split must be between 0 and 1")
+        if feature_selection_alpha <= 0.0:
+            raise ValueError("feature_selection_alpha must be greater than 0")
+        if feature_selection_error_tolerance < 0.0:
+            raise ValueError("feature_selection_error_tolerance cannot be negative")
+        if feature_selection_min_samples < 2:
+            raise ValueError("feature_selection_min_samples must be at least 2")
+        if feature_selection_model_cache_size < 0:
+            raise ValueError("feature_selection_model_cache_size cannot be negative")
+        if feature_selection_reference_confidence is not None and not (
+            0.0 <= feature_selection_reference_confidence <= 1.0
+        ):
+            raise ValueError(
+                "feature_selection_reference_confidence must be between 0 and 1"
+            )
+
+        space_parameters = dict(space_parameters or {})
+        space_parameters.setdefault(
+            "feature_model_cache_size", feature_selection_model_cache_size
+        )
+        if feature_selection_features is not None:
+            feature_selection_features = list(feature_selection_features)
+            space_parameters["active_feature_labels"] = feature_selection_features
+
+        super().__init__(
+            name=name,
+            class_name=class_name,
+            space_parameters=space_parameters,
+            **params,
+        )
+        self.feature_selection_trigger = feature_selection_trigger
+        self.feature_selection_reselect_up_ratio = feature_selection_reselect_up_ratio
+        self.feature_selection_reselect_down_ratio = feature_selection_reselect_down_ratio
+        self.feature_selection_restore_ratio = feature_selection_restore_ratio
+        self.feature_selection_target_column = feature_selection_target_column
+        self.feature_selection_alpha = feature_selection_alpha
+        self.feature_selection_validation_split = feature_selection_validation_split
+        self.feature_selection_error_tolerance = feature_selection_error_tolerance
+        self.feature_selection_min_samples = feature_selection_min_samples
+        self.feature_selection_model_cache_size = feature_selection_model_cache_size
+        self.feature_selection_features = feature_selection_features
+        self._feature_selection_space_parameters = dict(space_parameters)
+        self._feature_selection_has_run = feature_selection_features is not None
+        self._feature_selection_reference_confidence = (
+            feature_selection_reference_confidence
+            if feature_selection_reference_confidence is not None
+            else (
+                feature_selection_trigger
+                if feature_selection_features is not None
+                else None
+            )
+        )
+        self.register_duplicate_parameters(
+            feature_selection_trigger=feature_selection_trigger,
+            feature_selection_reselect_up_ratio=feature_selection_reselect_up_ratio,
+            feature_selection_reselect_down_ratio=feature_selection_reselect_down_ratio,
+            feature_selection_restore_ratio=feature_selection_restore_ratio,
+            feature_selection_target_column=feature_selection_target_column,
+            feature_selection_alpha=feature_selection_alpha,
+            feature_selection_validation_split=feature_selection_validation_split,
+            feature_selection_error_tolerance=feature_selection_error_tolerance,
+            feature_selection_min_samples=feature_selection_min_samples,
+            feature_selection_model_cache_size=feature_selection_model_cache_size,
+            feature_selection_features=feature_selection_features,
+            feature_selection_reference_confidence=(
+                self._feature_selection_reference_confidence
+            ),
+        )
+
+    def _select_active_features(self):
+        data = self.space.data_container
+        if data is None or len(data) < self.feature_selection_min_samples:
+            sample_count = len(data) if data is not None else 0
+            self.get_logger().info(
+                f"DEBUG - Feature selection for P-Node {self.name} is waiting "
+                f"for samples: found {sample_count}, need "
+                f"{self.feature_selection_min_samples}."
+            )
+            return False
+        try:
+            selected = select_features(
+                data,
+                target_column=self.feature_selection_target_column,
+                alpha=self.feature_selection_alpha,
+                validation_split=self.feature_selection_validation_split,
+                error_tolerance=self.feature_selection_error_tolerance,
+                min_samples=self.feature_selection_min_samples,
+                random_seed=getattr(self, "random_seed", 0),
+                logger=self.get_logger(),
+            )
+        except FeatureSelectionNotReady as error:
+            self.get_logger().info(
+                f"DEBUG - Feature selection for P-Node {self.name} is not ready: "
+                f"{error}."
+            )
+            return False
+
+        self.space.set_feature_labels(
+            selected,
+            validation_split=self.feature_selection_validation_split,
+        )
+        self.space_changed()
+        self.feature_selection_features = selected
+        self._feature_selection_reference_confidence = self.success_rate
+        self._feature_selection_space_parameters["active_feature_labels"] = list(
+            selected
+        )
+        self.register_duplicate_parameters(
+            feature_selection_features=selected,
+            space_parameters=dict(self._feature_selection_space_parameters),
+            feature_selection_reference_confidence=(
+                self._feature_selection_reference_confidence
+            ),
+        )
+        self.get_logger().info(
+            f"DEBUG - Active feature labels for P-Node {self.name}: {selected}; "
+            f"available labels: {self.space.data_feature_labels}."
+        )
+        return True
+
+    def _update_feature_selection(self):
+        if not self.space or self.feature_selection_trigger == 0.0:
+            return
+
+        trigger = self.feature_selection_trigger
+        confidence = self.success_rate
+        all_features = self.space.data_feature_labels
+        if not all_features:
+            return
+        if not self._feature_selection_has_run:
+            if confidence >= trigger:
+                self.get_logger().info(
+                    f"DEBUG - P-Node {self.name} confidence {confidence:.3f} "
+                    f"reached initial selection trigger {trigger:.3f}."
+                )
+                if self._select_active_features():
+                    self._feature_selection_has_run = True
+            return
+
+        is_reduced = self.space.feature_labels != all_features
+        if is_reduced and confidence < trigger * self.feature_selection_restore_ratio:
+            self.space.set_feature_labels(
+                all_features,
+                validation_split=self.feature_selection_validation_split,
+            )
+            self.space_changed()
+            self.feature_selection_features = None
+            self._feature_selection_has_run = False
+            self._feature_selection_reference_confidence = None
+            self._feature_selection_space_parameters["active_feature_labels"] = list(
+                all_features
+            )
+            self.register_duplicate_parameters(
+                feature_selection_features=None,
+                space_parameters=dict(self._feature_selection_space_parameters),
+                feature_selection_reference_confidence=None,
+            )
+            self.get_logger().warning(
+                f"DEBUG - Restored all feature labels for P-Node {self.name}: "
+                f"{all_features}; confidence {confidence:.3f} is below restore "
+                f"threshold {trigger * self.feature_selection_restore_ratio:.3f}."
+            )
+        elif confidence < trigger * self.feature_selection_restore_ratio:
+            self._feature_selection_has_run = False
+            self._feature_selection_reference_confidence = None
+            self.feature_selection_features = None
+            self.register_duplicate_parameters(
+                feature_selection_features=None,
+                feature_selection_reference_confidence=None,
+            )
+        else:
+            reference = self._feature_selection_reference_confidence
+            if reference is None:
+                self._feature_selection_reference_confidence = confidence
+                self.register_duplicate_parameters(
+                    feature_selection_reference_confidence=confidence
+                )
+                return
+
+            upper_band = reference * self.feature_selection_reselect_up_ratio
+            lower_band = reference * self.feature_selection_reselect_down_ratio
+            if confidence >= upper_band or confidence <= lower_band:
+                direction = "above" if confidence >= upper_band else "below"
+                boundary = upper_band if direction == "above" else lower_band
+                self.get_logger().info(
+                    f"DEBUG - P-Node {self.name} confidence {confidence:.3f} is "
+                    f"{direction} its reselection band boundary {boundary:.3f} "
+                    f"(reference={reference:.3f}); re-running feature selection."
+                )
+                self._select_active_features()
+
+    def add_points(self, points, confidences):
+        result = super().add_points(points, confidences)
+        if result:
+            self._update_feature_selection()
+        return result
+
 
 def main(args = None):
     rclpy.init(args=args)

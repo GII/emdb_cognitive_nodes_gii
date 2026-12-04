@@ -132,6 +132,57 @@ of the drives that are part of the robot's motivational system. That is, it is i
     :members:
     :show-inheritance:
 
+++++++++++++++++++++++++++
+Optional feature selection
++++++++++++++++++++++++++
+
+``PNodeFeatureSelection`` and ``GoalLearnedSpaceFeatureSelection`` are opt-in
+subclasses; the existing ``PNode`` and Goal classes keep their current behavior.
+They select active space features with grouped holdout LASSO when confidence
+reaches a trigger. The P-Node trigger defaults to ``0.5``; the learned Goal
+trigger defaults to half of ``min_confidence``. After each successful
+selection, a new selection runs when confidence crosses above 1.25 times or
+below 0.75 times the confidence recorded at the previous selection. If
+confidence falls below one tenth of the initial trigger, all features are
+restored. The band multipliers, restore ratio, and LASSO settings can be
+overridden in the experiment connector parameters.
+
+All samples remain stored with their original feature columns. Spaces project
+queries onto the active features, refit SVM/ANN models after a projection
+change, and keep a bounded cache of fitted models by feature set.
+
+For example, replace the connector defaults with the optional classes and set
+any desired selector parameters:
+
+.. code-block:: yaml
+
+    Connectors:
+        -
+            data: PNode
+            default_class: cognitive_nodes.pnode.PNodeFeatureSelection
+            parameters:
+                space_class: cognitive_nodes.space.ANNSpace
+                feature_selection_trigger: 0.5
+                feature_selection_reselect_up_ratio: 1.25
+                feature_selection_reselect_down_ratio: 0.75
+                feature_selection_restore_ratio: 0.1
+                feature_selection_alpha: 0.01
+        -
+            data: Goal
+            default_class: cognitive_nodes.goal.GoalLearnedSpaceFeatureSelection
+            parameters:
+                space_class: cognitive_nodes.space.ANNSpace
+                min_confidence: 0.9
+                feature_selection_trigger: 0.45
+                feature_selection_reselect_up_ratio: 1.25
+                feature_selection_reselect_down_ratio: 0.75
+                feature_selection_validation_split: 0.2
+
+++++++++++++
+.. automodule:: cognitive_nodes.feature_selection
+    :members:
+    :show-inheritance:
+
 ++++++++
 Episodes
 ++++++++

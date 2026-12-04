@@ -5,6 +5,7 @@ import os
 import numpy as np
 import threading
 import copy
+from collections import OrderedDict
 from numpy.lib.recfunctions import structured_to_unstructured, require_fields
 import pandas as pd
 from sklearn import svm
@@ -77,7 +78,13 @@ class PointBasedSpace(Space):
     of both, and :meth:`add_point` also adds the points to the parent.
     """
 
-    def __init__(self, size=30000, **kwargs):
+    def __init__(
+        self,
+        size=30000,
+        active_feature_labels=None,
+        feature_model_cache_size=4,
+        **kwargs,
+    ):
         """
         Init attributes when a new object is created.
 
@@ -88,6 +95,11 @@ class PointBasedSpace(Space):
         """
         self._data = None
         self.real_size = size
+        self._active_feature_labels = (
+            list(active_feature_labels) if active_feature_labels is not None else None
+        )
+        self.feature_model_cache_size = max(0, int(feature_model_cache_size))
+        self._feature_model_cache = OrderedDict()
         super().__init__(**kwargs)
 
     @property
@@ -105,32 +117,52 @@ class PointBasedSpace(Space):
         """
         Get the members of the space.
 
-        The values are read with ``Container.read_numpy`` (cheaper than ``read``), from the oldest point to the newest, and
-        the ``confidence`` column is removed. The result is a new array.
+        The values are read with ``Container.read_numpy`` in sample order and
+        restricted to the active feature labels. The stored Container retains
+        every feature.
 
         :return: The points and antipoints, with one row per point and one column per feature of the space. An empty 1D array if the space has no data yet.
         :rtype: numpy.ndarray
         """
         if self._data is not None:
-            # read_numpy is much cheaper than read(), which builds a new xarray object. Same values and order;
-            # np.delete returns a new array, as before
             values, _ = self._data.read_numpy()
-            return np.delete(values, self._data.feature_labels.index("confidence"), axis=1)
+            indexes = [
+                self.data_feature_labels.index(label)
+                for label in self.feature_labels
+            ]
+            return values[:, indexes]
         else:
             return np.array([])
 
     @property
     def feature_labels(self):
         """
-        Get the feature labels of the space.
+        Get the active feature labels of the space.
 
-        :return: The feature labels of the space, without ``confidence``. An empty list if the space has no data yet.
+        :return: The active feature labels, without the target column.
         :rtype: list[str]
         """
         if self._data is not None:
-            return self._data.feature_labels[:-1]  # Exclude the last label which is "confidence"
+            if self._active_feature_labels is None:
+                return self.data_feature_labels
+            return list(self._active_feature_labels)
         else:
-            return []
+            return list(self._active_feature_labels or [])
+
+    @property
+    def data_feature_labels(self):
+        """Return all feature labels stored in the space, including inactive features."""
+        if self._data is not None:
+            return [
+                label for label in self._data.feature_labels
+                if label != "confidence"
+            ]
+        return list(getattr(self, "input_labels", []))
+
+    @property
+    def data_container(self):
+        """Return the full-feature Container, or None before learning."""
+        return self._data
     
     @property
     def memberships(self):
@@ -187,8 +219,51 @@ class PointBasedSpace(Space):
         :type size: int
         """
         labels = point.feature_labels + ["confidence"]
-        self.input_labels = point.feature_labels
+        self.input_labels = list(point.feature_labels)
+        if self._active_feature_labels is not None:
+            unknown = set(self._active_feature_labels).difference(self.input_labels)
+            if unknown:
+                raise ValueError(
+                    f"Active features are not present in the space data: {sorted(unknown)}"
+                )
+        else:
+            self._active_feature_labels = list(self.input_labels)
         self._data = Container(name=self.ident + "_data", max_size=size, container_type="space", labels=labels)
+
+    def set_feature_labels(self, feature_labels, validation_split=0.2):
+        """
+        Set the active feature projection without changing the stored samples.
+
+        :param feature_labels: Active feature labels. Their order follows the original Container.
+        :type feature_labels: list[str]
+        :param validation_split: Validation fraction used when a model-based space is refitted.
+        :type validation_split: float
+        :raises ValueError: If the list is empty, contains duplicates or unknown labels.
+        """
+        requested = list(feature_labels)
+        if not requested:
+            raise ValueError("At least one active feature is required")
+        if len(set(requested)) != len(requested):
+            raise ValueError("Active feature labels must be unique")
+
+        available = self.data_feature_labels
+        unknown = set(requested).difference(available)
+        if unknown:
+            raise ValueError(
+                f"Active features are not present in the space data: {sorted(unknown)}"
+            )
+
+        requested_set = set(requested)
+        ordered = [label for label in available if label in requested_set]
+        old_labels = self.feature_labels
+        if ordered == old_labels:
+            return
+
+        self._active_feature_labels = ordered
+        self._on_feature_labels_changed(old_labels, validation_split)
+
+    def _on_feature_labels_changed(self, old_labels, validation_split):
+        """Refit a model after its input feature projection changes."""
 
     def learnable(self):
         """
@@ -221,6 +296,19 @@ class PointBasedSpace(Space):
         labels = self._data.feature_labels
         self._data.push(data, labels, timestamps=timestamps)
 
+    def reload_data_rows(self, indexes):
+        """Keep selected sample rows while retaining every stored feature."""
+        values, timestamps = self._data.read_numpy()
+        selected_values = values[indexes].copy()
+        selected_timestamps = timestamps[indexes].copy()
+        self._data.clear()
+        if selected_values.size:
+            self._data.push(
+                selected_values,
+                src_labels=self._data.feature_labels,
+                timestamps=selected_timestamps,
+            )
+
     def data_from_perception(self, perception: Container):
         """
         Select the features of the space from the given perception.
@@ -233,10 +321,10 @@ class PointBasedSpace(Space):
         :rtype: numpy.ndarray
         :raises KeyError: If the perception lacks any feature of the space.
         """
-        # The features of the space, in its order (see members about read_numpy)
+        # Select the active features in their stored order.
         perception_labels = perception.feature_labels
         try:
-            columns = [perception_labels.index(label) for label in self._data.feature_labels[:-1]]
+            columns = [perception_labels.index(label) for label in self.feature_labels]
         except ValueError as error:
             raise KeyError(f"The perception does not have every feature of the space: {error}") from error
         values, _ = perception.read_numpy()
@@ -864,6 +952,20 @@ class SVMSpace(PointBasedSpace):
         )
         return score
 
+    def _on_feature_labels_changed(self, old_labels, validation_split):
+        if self.feature_model_cache_size:
+            old_key = tuple(old_labels)
+            self._feature_model_cache[old_key] = self.model
+            self._feature_model_cache.move_to_end(old_key)
+            while len(self._feature_model_cache) > self.feature_model_cache_size:
+                self._feature_model_cache.popitem(last=False)
+
+            new_key = tuple(self.feature_labels)
+            self.model = self._feature_model_cache.pop(new_key, self.model)
+
+        if self._configured and self.learnable():
+            self.fit_and_score()
+
     def remove_close_points(self):
         """
         Remove points that are too close in space.
@@ -876,8 +978,6 @@ class SVMSpace(PointBasedSpace):
         threshold = 0
         previous_size = self.size
         members = self.members.copy()
-        memberships = self.memberships.copy()
-        timestamps = self._data.read(ordered=True).coords["timestamp"].values.copy()
         score = 0.3
         while score < 1.0:
             # Adjusted threshold to be more aggressive in removing close points in each iteration
@@ -886,25 +986,22 @@ class SVMSpace(PointBasedSpace):
             distances = np.linalg.norm(members - members[-1], axis=1)
             # Keep only those members that are farther than the threshold distance from the last member
             indexes = distances > threshold
-            filtered_members = members[indexes]
-            filtered_memberships = memberships[indexes]
-            filtered_timestamps = timestamps[indexes]
             # Update size of the space
-            size = len(filtered_members)
+            size = int(np.count_nonzero(indexes))
             # If any points were removed, add the last member back to the space and fit the model again to check the score
             if size < previous_size - 1:
-                # Add the last member back to the filtered members, memberships and timestamps arrays
-                filtered_members = np.concatenate([filtered_members, members[-1:]], axis=0)
-                filtered_memberships = np.concatenate([filtered_memberships, memberships[-1:]], axis=0)
-                filtered_timestamps = np.concatenate([filtered_timestamps, timestamps[-1:]], axis=0)
-                # Reload the data structure with the filtered members and memberships
-                self.reload_members(filtered_members, filtered_memberships, timestamps=filtered_timestamps)
+                # Preserve the full-feature samples while pruning rows by their active projection.
+                retained_indexes = np.concatenate(
+                    [np.flatnonzero(indexes), np.array([len(members) - 1])]
+                )
+                self.reload_data_rows(retained_indexes)
+                members = self.members.copy()
+                previous_size = len(members)
                 # Fit the model and calculate the score with the filtered members
                 if self.learnable():
                     score = self.fit_and_score()
                 else:
                     score = 1.0 # Prevent training with insufficient data, which can lead to errors in the SVM.
-
 
     def add_point(self, perceptions, confidences):
         """
@@ -1160,7 +1257,15 @@ class ANNSpace(PointBasedSpace):
             self.dropout = checkpoint['dropout']
             self.learning_rate = checkpoint['learning_rate']
             self.weight_decay = checkpoint['weight_decay']
-            self.input_labels = checkpoint.get("input_labels")
+            model_input_labels = checkpoint.get("input_labels")
+            self.input_labels = checkpoint.get(
+                "full_input_labels", model_input_labels
+            )
+            active_labels = checkpoint.get(
+                "active_feature_labels", model_input_labels
+            )
+            if active_labels is not None:
+                self._active_feature_labels = list(active_labels)
             
             # Configure model architecture
             self.configure_model(self.input_length)
@@ -1212,7 +1317,9 @@ class ANNSpace(PointBasedSpace):
             "learning_rate": self.learning_rate,
             "weight_decay": self.weight_decay,
             "dropout": self.dropout,
-            "input_labels": getattr(self, "input_labels", self.feature_labels),
+            "input_labels": self.feature_labels,
+            "full_input_labels": self.data_feature_labels,
+            "active_feature_labels": self.feature_labels,
         }
         
         torch.save(checkpoint, filepath)
@@ -1668,6 +1775,55 @@ class ANNSpace(PointBasedSpace):
             sample_weights=weights,
             reset_optimizer=False,
         )
+
+    def _on_feature_labels_changed(self, old_labels, validation_split):
+        if self._configured and self.feature_model_cache_size:
+            old_key = tuple(old_labels)
+            self._feature_model_cache[old_key] = (
+                self.model,
+                self.optimizer,
+                self.input_length,
+            )
+            self._feature_model_cache.move_to_end(old_key)
+            while len(self._feature_model_cache) > self.feature_model_cache_size:
+                self._feature_model_cache.popitem(last=False)
+
+        if not self._has_training_data():
+            self._configured = False
+            self.model = None
+            self.optimizer = None
+            self.new_points = 0
+            return
+
+        new_key = tuple(self.feature_labels)
+        cached = self._feature_model_cache.pop(new_key, None)
+        if cached is None:
+            self.configure_model(len(self.feature_labels))
+            reset_optimizer = True
+        else:
+            self.model, self.optimizer, self.input_length = cached
+            self._configured = True
+            reset_optimizer = False
+
+        memberships = np.clip(self.memberships.reshape(-1), 0.0, 1.0)
+        n_negative = int(np.count_nonzero(memberships <= 0.0))
+        n_positive = int(np.count_nonzero(memberships > 0.0))
+        weights = np.ones_like(memberships, dtype=np.float32)
+        if n_negative:
+            weights[memberships <= 0.0] = len(memberships) / (2.0 * n_negative)
+        if n_positive:
+            weights[memberships > 0.0] = len(memberships) / (2.0 * n_positive)
+
+        self._train(
+            self.members,
+            memberships,
+            epochs=max(self.bootstrap_updates, 5),
+            validation_split=validation_split,
+            sample_weights=weights,
+            verbose=1,
+            reset_optimizer=reset_optimizer,
+        )
+        self.new_points = 0
 
     def get_probability(self, perceptions):
         """
