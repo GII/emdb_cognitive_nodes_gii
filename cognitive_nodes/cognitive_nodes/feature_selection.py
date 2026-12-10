@@ -1,10 +1,14 @@
-"""LASSO-based feature selection for cognitive-node space data."""
+"""Pluggable feature selectors for cognitive-node space data."""
 
+from abc import ABC, abstractmethod
+import logging
 import numpy as np
 from sklearn.linear_model import Lasso
 from sklearn.model_selection import GroupShuffleSplit
+from sklearn.preprocessing import SplineTransformer
 
 from core.container import Container
+from core.utils import class_from_classname
 
 FAILED_FEATURE_SET_BUFFER_SIZE = 2
 
@@ -26,10 +30,10 @@ class FeatureSelectionNotReady(Exception):
     """Raised when a Container does not yet have enough distinct samples to select features."""
 
 
-def select_features(
+def _run_feature_selection(
+    selector,
     data: Container,
     target_column="confidence",
-    alpha=0.01,
     validation_split=0.2,
     error_tolerance=0.2,
     min_samples=20,
@@ -40,18 +44,17 @@ def select_features(
     preferred_improvement_margin=0.0,
 ):
     """
-    Select a compact feature subset using grouped holdout error.
+    Apply the shared fit, evaluate, and eliminate workflow.
 
     The target and candidate features are read by label from ``data``. Rows
     with non-finite target or feature values are ignored, and identical feature
-    rows are kept in the same validation split. At each elimination step a
-    LASSO model is refitted, the feature with the smallest absolute
-    coefficient-times-range is removed, and validation MSE is measured. The
-    error tolerance stops elimination when validation error grows too much.
-    The subset with the lowest validation MSE among the evaluated subsets is
-    returned; subsets with numerically close errors prefer fewer features.
-    After the initial fit, features with coefficients close to zero are pruned
-    together before regular one-at-a-time elimination.
+    rows are kept in the same validation split. At each elimination step the
+    selector's model is refitted and validation MSE is measured. The feature
+    with the lowest selector-provided weight is removed. The error tolerance
+    stops elimination when validation error grows too much. The subset with
+    the lowest validation MSE among the evaluated subsets is returned;
+    subsets with numerically close errors prefer fewer features. After the
+    initial fit, features with near-zero weights are pruned together.
     Recent failed sets can be excluded from selection. An incumbent feature
     set can also be retained unless the selected alternative improves its
     validation MSE by ``preferred_improvement_margin``.
@@ -60,8 +63,6 @@ def select_features(
     :type data: core.container.Container
     :param target_column: Label of the target column, defaults to ``"confidence"``.
     :type target_column: str
-    :param alpha: Fixed LASSO regularization strength, defaults to ``0.01``.
-    :type alpha: float
     :param validation_split: Fraction of distinct feature rows held out for
         validation, defaults to ``0.2``.
     :type validation_split: float
@@ -82,8 +83,9 @@ def select_features(
     :param preferred_improvement_margin: Relative MSE improvement required to
         switch away from the preferred feature set.
     :type preferred_improvement_margin: float
-    :return: Selected feature labels, in their original order.
-    :rtype: list[str]
+    :return: Selected labels in original order and selector-provided weights
+        for every candidate feature.
+    :rtype: tuple[list[str], dict[str, float]]
     :raises TypeError: If ``data`` is not a :class:`core.container.Container`.
     :raises ValueError: If the target, parameters, or sample values are invalid.
     :raises FeatureSelectionNotReady: If there are too few samples or distinct feature rows.
@@ -92,8 +94,6 @@ def select_features(
         raise TypeError("data must be a core.container.Container")
     if not 0.0 < validation_split < 1.0:
         raise ValueError("validation_split must be between 0 and 1")
-    if alpha <= 0.0:
-        raise ValueError("alpha must be greater than 0")
     if error_tolerance < 0.0:
         raise ValueError("error_tolerance cannot be negative")
     if preferred_improvement_margin < 0.0:
@@ -170,6 +170,26 @@ def select_features(
         raise FeatureSelectionNotReady(
             "Grouped validation did not produce both training and validation samples"
         )
+
+    def get_weights(model, model_features, model_labels):
+        weights = np.asarray(
+            selector.calculate_feature_weights(
+                model,
+                model_features,
+                model_labels,
+            ),
+            dtype=float,
+        )
+        if weights.shape != (len(model_labels),):
+            raise ValueError(
+                "Feature weight count does not match the candidate features"
+            )
+        if not np.isfinite(weights).all():
+            raise ValueError("Feature selector produced non-finite feature weights")
+        if np.any(weights < 0.0):
+            raise ValueError("Feature weights must be non-negative importance scores")
+        return weights
+
     active_indexes = list(range(len(feature_labels)))
     best_error = None
     selected_indexes = active_indexes.copy()
@@ -177,19 +197,46 @@ def select_features(
     stop_reason = "only one feature remains"
     evaluation_rows = []
     evaluated_candidates = []
+    non_converged_fits = []
     pending_removal = "(initial full set)"
+    feature_weights = None
 
     while True:
         active_labels = [feature_labels[index] for index in active_indexes]
-        model = Lasso(alpha=alpha, max_iter=10000)
-        model.fit(x[train_indexes][:, active_indexes], y[train_indexes])
-        predictions = model.predict(x[validation_indexes][:, active_indexes])
+        model = selector.create_model()
+        selector.fit_model(
+            model,
+            x[train_indexes][:, active_indexes],
+            y[train_indexes],
+        )
+        if hasattr(model, "converged_") and not model.converged_:
+            non_converged_fits.append(
+                (
+                    active_labels,
+                    getattr(model, "n_iter_", None),
+                    getattr(model, "max_iter", None),
+                )
+            )
+        predictions = selector.predict(
+            model,
+            x[validation_indexes][:, active_indexes],
+        )
         error = float(np.mean((predictions - y[validation_indexes]) ** 2))
         if not np.isfinite(error):
-            raise ValueError("LASSO produced a non-finite validation error")
+            raise ValueError("Feature selector produced a non-finite validation error")
         evaluated_candidates.append((tuple(active_indexes), error))
 
         is_initial_fit = best_error is None
+        if is_initial_fit:
+            initial_importance = get_weights(
+                model,
+                x[train_indexes],
+                feature_labels,
+            )
+            feature_weights = {
+                label: float(weight)
+                for label, weight in zip(feature_labels, initial_importance)
+            }
         decision = ""
         stop_after_evaluation = False
         if is_initial_fit:
@@ -226,22 +273,25 @@ def select_features(
             break
 
         if is_initial_fit and len(active_indexes) > 1:
-            near_zero_positions = np.flatnonzero(np.isclose(model.coef_, 0.0))
+            active_x = x[train_indexes][:, active_indexes]
+            importance = get_weights(
+                model,
+                active_x,
+                active_labels,
+            )
+            near_zero_positions = np.flatnonzero(np.isclose(importance, 0.0))
             if near_zero_positions.size:
-                active_x = x[train_indexes][:, active_indexes]
-                feature_ranges = np.ptp(active_x, axis=0)
-                all_coefficients_close = (
+                all_weights_close = (
                     near_zero_positions.size == len(active_indexes)
                 )
-                if all_coefficients_close:
-                    importance = np.abs(model.coef_) * feature_ranges
+                if all_weights_close:
                     retained_position = int(np.argmax(importance))
                     near_zero_positions = near_zero_positions[
                         near_zero_positions != retained_position
                     ]
                     retained_note = (
                         f"; retained {active_labels[retained_position]!r} "
-                        "because all coefficients are close to zero"
+                        "because all weights are close to zero"
                     )
                 else:
                     retained_note = ""
@@ -252,11 +302,11 @@ def select_features(
                 }
                 removed_description = ", ".join(
                     f"{active_labels[position]} "
-                    f"(coefficient={model.coef_[position]:.4g})"
+                    f"(weight={importance[position]:.4g})"
                     for position in near_zero_positions
                 )
                 pending_removal = (
-                    f"near-zero coefficients: {removed_description}"
+                    f"near-zero weights: {removed_description}"
                     f"{retained_note}"
                 )
                 active_indexes = [
@@ -270,14 +320,16 @@ def select_features(
             break
 
         active_x = x[train_indexes][:, active_indexes]
-        feature_ranges = np.ptp(active_x, axis=0)
-        importance = np.abs(model.coef_) * feature_ranges
+        importance = get_weights(
+            model,
+            active_x,
+            active_labels,
+        )
         least_important = int(np.argmin(importance))
         removed_label = active_labels[least_important]
         removed_description = (
             f"{removed_label} "
-            f"(importance={importance[least_important]:.4g}, "
-            f"range={feature_ranges[least_important]:.4g})"
+            f"(weight={importance[least_important]:.4g})"
         )
         pending_removal = removed_description
         active_indexes.pop(least_important)
@@ -337,12 +389,14 @@ def select_features(
                     None,
                 )
                 if incumbent_result is None:
-                    incumbent_model = Lasso(alpha=alpha, max_iter=10000)
-                    incumbent_model.fit(
+                    incumbent_model = selector.create_model()
+                    selector.fit_model(
+                        incumbent_model,
                         x[train_indexes][:, preferred_feature_indexes],
                         y[train_indexes],
                     )
-                    incumbent_predictions = incumbent_model.predict(
+                    incumbent_predictions = selector.predict(
+                        incumbent_model,
                         x[validation_indexes][:, preferred_feature_indexes]
                     )
                     incumbent_result = float(
@@ -355,7 +409,7 @@ def select_features(
                     )
                     if not np.isfinite(incumbent_result):
                         raise ValueError(
-                            "LASSO produced a non-finite incumbent "
+                            "Feature selector produced a non-finite incumbent "
                             "validation error"
                         )
                 incumbent_error = incumbent_result
@@ -387,17 +441,33 @@ def select_features(
         for index, label in enumerate(feature_labels)
         if index in selected
     ]
+    if non_converged_fits:
+        warning_lines = [
+            "Feature-selection model did not converge; using its current "
+            "coefficients:"
+        ]
+        for fit_labels, iterations, max_iter in non_converged_fits:
+            warning_lines.append(
+                f"  subset {{{','.join(fit_labels)}}}: "
+                f"iterations={iterations}, max_iter={max_iter}"
+            )
+        warning_message = "\n".join(warning_lines)
+        if logger is None:
+            logging.getLogger(__name__).warning(warning_message)
+        else:
+            logger.warning(warning_message)
+
     if logger is not None:
         diagnostic_lines = [
-            "DEBUG - LASSO feature-selection evaluation: "
+            f"DEBUG - {type(selector).__name__} feature-selection evaluation: "
             f"target={target_column!r}, candidates={len(feature_labels)}, "
             f"finite_rows={len(y)}, distinct_rows={group_count}, "
             f"train_rows={len(train_indexes)}, "
-            f"validation_rows={len(validation_indexes)}, alpha={alpha}, "
+            f"validation_rows={len(validation_indexes)}, "
             f"validation_split={validation_split}, "
             f"error_tolerance={error_tolerance}, random_seed={random_seed}.",
             "DEBUG - Feature selection table: "
-            "step | subset n | removed to obtain subset "
+            "step | subset n | lowest-weight feature(s) removed "
             "| validation MSE | decision",
         ]
         for step, (subset_size, removed, error, decision) in enumerate(
@@ -429,4 +499,341 @@ def select_features(
             f"stop reason: {stop_reason}."
         )
         logger.info("\n".join(diagnostic_lines))
-    return selected_labels
+    return selected_labels, feature_weights
+
+
+class FeatureSelector(ABC):
+    """Shared feature-selection workflow with pluggable model and weight hooks.
+
+    Subclasses configure a model and implement ``calculate_feature_weights``.
+    The inherited ``select_features`` method handles validation, fitting,
+    evaluation, iterative elimination, and safeguards for every selector.
+    """
+
+    def __init__(self, model_class=None, model_parameters=None):
+        if isinstance(model_class, str):
+            model_class = class_from_classname(model_class)
+        self.model_class = model_class
+        self.model_parameters = dict(model_parameters or {})
+
+    def create_model(self):
+        """Create a fresh model for one fit/evaluation iteration."""
+        if self.model_class is None:
+            raise NotImplementedError(
+                "A FeatureSelector subclass must configure or create a model"
+            )
+        return self.model_class(**self.model_parameters)
+
+    def fit_model(self, model, features, target):
+        """Fit a model; subclasses may override for non-estimator APIs."""
+        return model.fit(features, target)
+
+    def predict(self, model, features):
+        """Predict validation targets; subclasses may override if needed."""
+        return model.predict(features)
+
+    @abstractmethod
+    def calculate_feature_weights(self, model, features, feature_labels):
+        """Return one comparable importance weight for each feature label."""
+
+    def select_features(
+        self,
+        data: Container,
+        target_column="confidence",
+        validation_split=0.2,
+        error_tolerance=0.2,
+        min_samples=20,
+        random_seed=0,
+        logger=None,
+        excluded_feature_sets=None,
+        preferred_feature_labels=None,
+        preferred_improvement_margin=0.0,
+    ) -> tuple[list[str], dict[str, float]]:
+        """Run shared iterative elimination; return labels and initial weights."""
+        return _run_feature_selection(
+            selector=self,
+            data=data,
+            target_column=target_column,
+            validation_split=validation_split,
+            error_tolerance=error_tolerance,
+            min_samples=min_samples,
+            random_seed=random_seed,
+            logger=logger,
+            excluded_feature_sets=excluded_feature_sets,
+            preferred_feature_labels=preferred_feature_labels,
+            preferred_improvement_margin=preferred_improvement_margin,
+        )
+
+
+class LassoFeatureSelector(FeatureSelector):
+    """Use LASSO and coefficient-times-range as the feature weight.
+
+    :param alpha: LASSO regularization strength.
+    :type alpha: float
+    :param max_iter: Maximum coordinate-descent iterations for each model fit.
+    :type max_iter: int
+    """
+
+    def __init__(self, alpha=0.01, max_iter=10000):
+        if alpha <= 0.0:
+            raise ValueError("alpha must be greater than 0")
+        if max_iter < 1:
+            raise ValueError("max_iter must be at least 1")
+        self.alpha = alpha
+        self.max_iter = max_iter
+        super().__init__(
+            model_class=Lasso,
+            model_parameters={"alpha": alpha, "max_iter": max_iter},
+        )
+
+    def calculate_feature_weights(self, model, features, feature_labels):
+        """Weight features by absolute coefficient times training range."""
+        ranges = np.ptp(features, axis=0)
+        weights = np.abs(model.coef_) * ranges
+        if weights.shape != (len(feature_labels),):
+            raise ValueError(
+                "LASSO coefficient count does not match the candidate features"
+            )
+        return weights
+
+
+class _SplineGroupLassoRegressor:
+    """Spline-expanded additive regressor with a group-LASSO penalty."""
+
+    def __init__(
+        self,
+        alpha=0.01,
+        n_knots=5,
+        degree=3,
+        max_iter=10000,
+        tol=1e-6,
+    ):
+        if alpha <= 0.0:
+            raise ValueError("alpha must be greater than 0")
+        if n_knots < 2:
+            raise ValueError("n_knots must be at least 2")
+        if degree < 1:
+            raise ValueError("degree must be at least 1")
+        if max_iter < 1:
+            raise ValueError("max_iter must be at least 1")
+        if tol <= 0.0:
+            raise ValueError("tol must be greater than 0")
+        self.alpha = alpha
+        self.n_knots = n_knots
+        self.degree = degree
+        self.max_iter = max_iter
+        self.tol = tol
+
+    def _transform(self, features, fit=False):
+        features = np.asarray(features, dtype=float)
+        if features.ndim != 2 or features.shape[1] == 0:
+            raise ValueError("features must be a non-empty 2D array")
+        if not np.isfinite(features).all():
+            raise ValueError("features must contain only finite values")
+
+        if fit:
+            self.input_feature_count_ = features.shape[1]
+            self.transformers_ = []
+            self.group_indexes_ = []
+            transformed_features = []
+            next_index = 0
+            for column_index in range(features.shape[1]):
+                column = features[:, column_index:column_index + 1]
+                distinct_values = np.unique(column)
+                if distinct_values.size <= 2:
+                    transformer = None
+                    transformed = column
+                else:
+                    transformer = SplineTransformer(
+                        n_knots=min(self.n_knots, distinct_values.size),
+                        degree=self.degree,
+                        knots="quantile",
+                        include_bias=False,
+                    )
+                    transformed = transformer.fit_transform(column)
+                self.transformers_.append(transformer)
+                transformed_features.append(transformed)
+                group_indexes = np.arange(
+                    next_index, next_index + transformed.shape[1]
+                )
+                self.group_indexes_.append(group_indexes)
+                next_index += transformed.shape[1]
+            expanded = np.hstack(transformed_features)
+            self.feature_means_ = np.mean(expanded, axis=0)
+            self.feature_scales_ = np.std(expanded, axis=0)
+            self.feature_scales_[self.feature_scales_ == 0.0] = 1.0
+            return (expanded - self.feature_means_) / self.feature_scales_
+
+        if features.shape[1] != self.input_feature_count_:
+            raise ValueError(
+                "Feature count does not match the fitted spline model"
+            )
+        transformed_features = []
+        for column_index, transformer in enumerate(self.transformers_):
+            column = features[:, column_index:column_index + 1]
+            if transformer is None:
+                transformed = column
+            else:
+                transformed = transformer.transform(column)
+            transformed_features.append(transformed)
+        expanded = np.hstack(transformed_features)
+        return (expanded - self.feature_means_) / self.feature_scales_
+
+    def fit(self, features, target):
+        target = np.asarray(target, dtype=float).reshape(-1)
+        features = np.asarray(features, dtype=float)
+        if features.ndim != 2 or len(target) != len(features):
+            raise ValueError("features and target have incompatible shapes")
+        if len(target) == 0 or not np.isfinite(target).all():
+            raise ValueError("target must contain finite values")
+
+        transformed = self._transform(features, fit=True)
+        self.target_mean_ = float(np.mean(target))
+        centered_target = target - self.target_mean_
+        sample_count, parameter_count = transformed.shape
+        lipschitz = (
+            float(np.linalg.norm(transformed, ord=2) ** 2 / sample_count)
+            if parameter_count
+            else 0.0
+        )
+        self.coef_ = np.zeros(parameter_count, dtype=float)
+        self.n_iter_ = 0
+        self.converged_ = True
+        if lipschitz == 0.0:
+            return self
+
+        coefficients = self.coef_.copy()
+        accelerated = coefficients.copy()
+        acceleration = 1.0
+        self.converged_ = False
+        for iteration in range(1, self.max_iter + 1):
+            gradient = transformed.T @ (
+                transformed @ accelerated - centered_target
+            ) / sample_count
+            candidate = accelerated - gradient / lipschitz
+            for group_indexes in self.group_indexes_:
+                group = candidate[group_indexes]
+                group_norm = float(np.linalg.norm(group))
+                threshold = (
+                    self.alpha * np.sqrt(len(group_indexes)) / lipschitz
+                )
+                if group_norm <= threshold:
+                    candidate[group_indexes] = 0.0
+                else:
+                    candidate[group_indexes] *= 1.0 - threshold / group_norm
+
+            next_acceleration = (
+                1.0 + np.sqrt(1.0 + 4.0 * acceleration**2)
+            ) / 2.0
+            accelerated = candidate + (
+                (acceleration - 1.0) / next_acceleration
+            ) * (candidate - coefficients)
+            difference = np.linalg.norm(candidate - coefficients)
+            coefficients = candidate
+            acceleration = next_acceleration
+            self.n_iter_ = iteration
+            if difference <= self.tol * max(1.0, np.linalg.norm(coefficients)):
+                self.converged_ = True
+                break
+
+        self.coef_ = coefficients
+        return self
+
+    def predict(self, features):
+        return self.target_mean_ + self._transform(features) @ self.coef_
+
+    def feature_effects(self, features):
+        transformed = self._transform(features)
+        return [
+            transformed[:, group_indexes] @ self.coef_[group_indexes]
+            for group_indexes in self.group_indexes_
+        ]
+
+
+class SplineGroupLassoFeatureSelector(FeatureSelector):
+    """Select features with spline expansion and group-level L1 regularization.
+
+    Numeric features with more than two distinct training values are expanded
+    with a spline basis. Binary and constant features remain unexpanded. The
+    group penalty operates over all basis columns belonging to one original
+    feature, while the shared selector workflow evaluates and eliminates
+    original features.
+
+    :param alpha: Group-LASSO regularization strength.
+    :type alpha: float
+    :param n_knots: Maximum number of knots per spline feature.
+    :type n_knots: int
+    :param degree: Polynomial degree of each spline basis.
+    :type degree: int
+    :param max_iter: Maximum iterations for the proximal solver.
+    :type max_iter: int
+    :param tol: Relative coefficient-change tolerance for solver convergence.
+    :type tol: float
+    """
+
+    def __init__(
+        self,
+        alpha=0.01,
+        n_knots=5,
+        degree=3,
+        max_iter=10000,
+        tol=1e-6,
+    ):
+        parameters = {
+            "alpha": alpha,
+            "n_knots": n_knots,
+            "degree": degree,
+            "max_iter": max_iter,
+            "tol": tol,
+        }
+        self.alpha = alpha
+        self.n_knots = n_knots
+        self.degree = degree
+        self.max_iter = max_iter
+        self.tol = tol
+        super().__init__(
+            model_class=_SplineGroupLassoRegressor,
+            model_parameters=parameters,
+        )
+
+    def calculate_feature_weights(self, model, features, feature_labels):
+        """Use each fitted feature's contribution variability as its weight."""
+        effects = model.feature_effects(features)
+        if len(effects) != len(feature_labels):
+            raise ValueError(
+                "Spline group count does not match the candidate features"
+            )
+        return np.asarray(
+            [np.std(effect) for effect in effects],
+            dtype=float,
+        )
+
+
+def select_features(
+    data: Container,
+    target_column="confidence",
+    alpha=0.01,
+    validation_split=0.2,
+    error_tolerance=0.2,
+    min_samples=20,
+    random_seed=0,
+    logger=None,
+    excluded_feature_sets=None,
+    preferred_feature_labels=None,
+    preferred_improvement_margin=0.0,
+):
+    """Compatibility helper returning only labels from the LASSO selector."""
+    selector = LassoFeatureSelector(alpha=alpha)
+    selected, _ = selector.select_features(
+        data=data,
+        target_column=target_column,
+        validation_split=validation_split,
+        error_tolerance=error_tolerance,
+        min_samples=min_samples,
+        random_seed=random_seed,
+        logger=logger,
+        excluded_feature_sets=excluded_feature_sets,
+        preferred_feature_labels=preferred_feature_labels,
+        preferred_improvement_margin=preferred_improvement_margin,
+    )
+    return selected

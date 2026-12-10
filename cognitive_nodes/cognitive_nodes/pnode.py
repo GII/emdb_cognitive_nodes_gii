@@ -9,9 +9,9 @@ from core.service_client import ServiceClientAsync
 from core.cognitive_node import CognitiveNode
 from cognitive_nodes.space import PointBasedSpace
 from cognitive_nodes.feature_selection import (
+    FeatureSelector,
     FeatureSelectionNotReady,
     remember_failed_feature_set,
-    select_features,
 )
 from core.container import Container, consolidate_containers
 from core.utils import class_from_classname
@@ -589,11 +589,12 @@ class PNodeFeatureSelection(PNode):
         feature_selection_reselect_down_ratio=0.75,
         feature_selection_restore_ratio=0.1,
         feature_selection_target_column="confidence",
-        feature_selection_alpha=0.01,
         feature_selection_validation_split=0.2,
         feature_selection_error_tolerance=0.1,
         feature_selection_min_samples=20,
         feature_selection_model_cache_size=4,
+        feature_selector_class="cognitive_nodes.feature_selection.LassoFeatureSelector",
+        feature_selector_parameters=None,
         feature_selection_features=None,
         feature_selection_reference_confidence=None,
         feature_selection_failed_sets=None,
@@ -614,14 +615,16 @@ class PNodeFeatureSelection(PNode):
             )
         if not 0.0 < feature_selection_validation_split < 1.0:
             raise ValueError("feature_selection_validation_split must be between 0 and 1")
-        if feature_selection_alpha <= 0.0:
-            raise ValueError("feature_selection_alpha must be greater than 0")
         if feature_selection_error_tolerance < 0.0:
             raise ValueError("feature_selection_error_tolerance cannot be negative")
         if feature_selection_min_samples < 2:
             raise ValueError("feature_selection_min_samples must be at least 2")
         if feature_selection_model_cache_size < 0:
             raise ValueError("feature_selection_model_cache_size cannot be negative")
+        selector_class = class_from_classname(feature_selector_class)
+        if not issubclass(selector_class, FeatureSelector):
+            raise TypeError("feature_selector_class must inherit from FeatureSelector")
+        feature_selector_parameters = dict(feature_selector_parameters or {})
         if feature_selection_reference_confidence is not None and not (
             0.0 <= feature_selection_reference_confidence <= 1.0
         ):
@@ -648,12 +651,15 @@ class PNodeFeatureSelection(PNode):
         self.feature_selection_reselect_down_ratio = feature_selection_reselect_down_ratio
         self.feature_selection_restore_ratio = feature_selection_restore_ratio
         self.feature_selection_target_column = feature_selection_target_column
-        self.feature_selection_alpha = feature_selection_alpha
         self.feature_selection_validation_split = feature_selection_validation_split
         self.feature_selection_error_tolerance = feature_selection_error_tolerance
         self.feature_selection_min_samples = feature_selection_min_samples
         self.feature_selection_model_cache_size = feature_selection_model_cache_size
+        self.feature_selector_class = feature_selector_class
+        self.feature_selector_parameters = feature_selector_parameters
+        self.feature_selector = selector_class(**feature_selector_parameters)
         self.feature_selection_features = feature_selection_features
+        self.feature_selection_weights = {}
         self.feature_selection_failed_sets = []
         for failed_set in feature_selection_failed_sets or []:
             self.feature_selection_failed_sets = remember_failed_feature_set(
@@ -677,11 +683,12 @@ class PNodeFeatureSelection(PNode):
             feature_selection_reselect_down_ratio=feature_selection_reselect_down_ratio,
             feature_selection_restore_ratio=feature_selection_restore_ratio,
             feature_selection_target_column=feature_selection_target_column,
-            feature_selection_alpha=feature_selection_alpha,
             feature_selection_validation_split=feature_selection_validation_split,
             feature_selection_error_tolerance=feature_selection_error_tolerance,
             feature_selection_min_samples=feature_selection_min_samples,
             feature_selection_model_cache_size=feature_selection_model_cache_size,
+            feature_selector_class=feature_selector_class,
+            feature_selector_parameters=dict(feature_selector_parameters),
             feature_selection_features=feature_selection_features,
             feature_selection_failed_sets=(
                 list(self.feature_selection_failed_sets)
@@ -702,10 +709,9 @@ class PNodeFeatureSelection(PNode):
             )
             return False
         try:
-            selected = select_features(
+            selected, weights = self.feature_selector.select_features(
                 data,
                 target_column=self.feature_selection_target_column,
-                alpha=self.feature_selection_alpha,
                 validation_split=self.feature_selection_validation_split,
                 error_tolerance=self.feature_selection_error_tolerance,
                 min_samples=self.feature_selection_min_samples,
@@ -730,6 +736,7 @@ class PNodeFeatureSelection(PNode):
         )
         self.space_changed()
         self.feature_selection_features = selected
+        self.feature_selection_weights = weights
         self._feature_selection_reference_confidence = self.success_rate
         self._feature_selection_space_parameters["active_feature_labels"] = list(
             selected

@@ -147,15 +147,34 @@ confidence falls below one tenth of the initial trigger, all features are
 restored. The band multipliers, restore ratio, and LASSO settings can be
 overridden in the experiment connector parameters.
 
+Feature-selection algorithms use the ``FeatureSelector`` interface. A selector
+class is supplied with ``feature_selector_class`` and its constructor options
+with ``feature_selector_parameters``; these are independent from the
+``feature_selection_*`` confidence-trigger and reselection settings.
+The base class owns the shared fit, validation, elimination, and safeguard
+workflow. Implementations configure a model (or override model creation,
+fitting, or prediction) and implement ``calculate_feature_weights`` to provide
+non-negative importance scores. The common workflow returns the selected
+labels and initial-fit weights for all candidate features.
+``LassoFeatureSelector`` configures LASSO and uses absolute
+coefficient-times-range as its weight method.
+``SplineGroupLassoFeatureSelector`` is an independent alternative: it expands
+numeric features with spline bases and applies a group-LASSO penalty across
+each original feature's basis terms. It reports the variability of each
+feature's fitted contribution as its importance score. Binary and constant
+features are left unexpanded. Its selector parameters are ``alpha``,
+``n_knots``, ``degree``, ``max_iter``, and ``tol``. This additive model captures
+nonlinear single-feature effects, but not feature interactions.
+
 The selector retains the evaluated subset with the lowest validation MSE;
 numerically close errors (as determined by ``numpy.isclose``) prefer the
 smaller subset. INFO logs include a compact table of each evaluated subset's
 size, features removed to obtain that subset, validation MSE for that subset,
 and selection decision.
-After fitting the full feature set, features with coefficients close to zero
-are removed together before one-at-a-time elimination. If every coefficient is
-close to zero, one feature with the greatest coefficient-times-range
-importance is retained so the candidate set remains nonempty.
+After fitting the full feature set, features with importance scores close to
+zero are removed together before one-at-a-time elimination. If every score is
+close to zero, one feature with the greatest importance is retained so the
+candidate set remains nonempty.
 On downward-confidence reselection, the current feature set is added to a
 two-entry recent-failure buffer and buffered sets are skipped when choosing the
 best evaluated subset. On upward-confidence reselection, the current set is
@@ -182,7 +201,10 @@ any desired selector parameters:
                 feature_selection_reselect_up_ratio: 1.25
                 feature_selection_reselect_down_ratio: 0.75
                 feature_selection_restore_ratio: 0.1
-                feature_selection_alpha: 0.01
+                feature_selector_class: cognitive_nodes.feature_selection.LassoFeatureSelector
+                feature_selector_parameters:
+                    alpha: 0.01
+                    max_iter: 10000
         -
             data: Goal
             default_class: cognitive_nodes.goal.GoalLearnedSpaceFeatureSelection
@@ -193,6 +215,23 @@ any desired selector parameters:
                 feature_selection_reselect_up_ratio: 1.25
                 feature_selection_reselect_down_ratio: 0.75
                 feature_selection_validation_split: 0.2
+                feature_selector_class: cognitive_nodes.feature_selection.LassoFeatureSelector
+                feature_selector_parameters:
+                    alpha: 0.01
+                    max_iter: 10000
+
+To use the standalone spline group-LASSO selector instead, configure the
+selector class and its model parameters independently:
+
+.. code-block:: yaml
+
+    feature_selector_class: cognitive_nodes.feature_selection.SplineGroupLassoFeatureSelector
+    feature_selector_parameters:
+        alpha: 0.01
+        n_knots: 5
+        degree: 3
+        max_iter: 10000
+        tol: 0.000001
 
 ++++++++++++
 .. automodule:: cognitive_nodes.feature_selection

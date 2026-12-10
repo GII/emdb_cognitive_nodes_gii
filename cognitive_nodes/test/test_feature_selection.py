@@ -30,9 +30,13 @@ def make_container(rows, labels, name="data", container_type="perception"):
 class RecordingLogger:
     def __init__(self):
         self.messages = []
+        self.warnings = []
 
     def info(self, message):
         self.messages.append(message)
+
+    def warning(self, message):
+        self.warnings.append(message)
 
 
 def test_selector_handles_duplicate_feature_rows_in_grouped_validation():
@@ -60,6 +64,126 @@ def test_selector_handles_duplicate_feature_rows_in_grouped_validation():
         f"Selected labels: {{{','.join(selected)}}}" in message
         for message in logger.messages
     )
+
+
+def test_lasso_selector_returns_features_and_dataset_weights(monkeypatch):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+            self.max_iter = max_iter
+
+        def fit(self, x, y):
+            self.coef_ = np.array([2.0, 0.0])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            return np.zeros(len(x))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(30, dtype=float)
+    data = make_container(
+        np.column_stack((values, values[::-1], np.zeros_like(values))),
+        ["signal", "noise", "confidence"],
+    )
+    selector = feature_selection_module.LassoFeatureSelector(
+        alpha=0.05,
+        max_iter=500,
+    )
+
+    selected, weights = selector.select_features(data, min_samples=2)
+
+    assert selected == ["signal"]
+    assert set(weights) == {"signal", "noise"}
+    assert weights["signal"] > 0.0
+    assert weights["noise"] == 0.0
+    assert selector.alpha == pytest.approx(0.05)
+    assert selector.max_iter == 500
+
+
+def test_spline_group_lasso_selector_finds_nonlinear_feature():
+    rng = np.random.default_rng(42)
+    signal = np.linspace(0.0, 1.0, 120)
+    noise = rng.normal(size=len(signal))
+    target = 0.5 + 0.35 * np.sin(2.0 * np.pi * signal)
+    data = make_container(
+        np.column_stack((signal, noise, target)),
+        ["signal", "noise", "confidence"],
+    )
+    selector = feature_selection_module.SplineGroupLassoFeatureSelector(
+        alpha=0.01,
+    )
+    model = selector.create_model().fit(
+        np.column_stack((signal, noise)),
+        target,
+    )
+
+    selected, weights = selector.select_features(data, min_samples=20)
+
+    assert selected == ["signal"]
+    assert weights["signal"] > 0.0
+    assert weights["noise"] == 0.0
+    predictions = model.predict(np.column_stack((signal, noise)))
+    assert np.mean((predictions - target) ** 2) < 0.02
+
+
+def test_spline_group_lasso_uses_current_coefficients_when_not_converged():
+    rng = np.random.default_rng(42)
+    signal = np.linspace(0.0, 1.0, 60)
+    noise = rng.normal(size=len(signal))
+    target = np.sin(2.0 * np.pi * signal)
+    data = make_container(
+        np.column_stack((signal, noise, target)),
+        ["signal", "noise", "confidence"],
+    )
+    selector = feature_selection_module.SplineGroupLassoFeatureSelector(
+        alpha=0.0001,
+        max_iter=1,
+        tol=1e-20,
+    )
+    logger = RecordingLogger()
+
+    selected, _ = selector.select_features(
+        data,
+        min_samples=20,
+        logger=logger,
+    )
+
+    assert selected
+    assert len(logger.warnings) == 1
+    assert "did not converge" in logger.warnings[0]
+    assert "using its current coefficients" in logger.warnings[0]
+
+
+def test_custom_model_uses_the_shared_feature_elimination_workflow():
+    class NonlinearModel:
+        def fit(self, x, y):
+            self.feature_importances_ = np.ones(x.shape[1])
+            return self
+
+        def predict(self, x):
+            return np.zeros(len(x))
+
+    class NonlinearFeatureSelector(feature_selection_module.FeatureSelector):
+        def __init__(self):
+            super().__init__(model_class=NonlinearModel)
+
+        def calculate_feature_weights(self, model, features, feature_labels):
+            return model.feature_importances_ * np.ptp(features, axis=0)
+
+    values = np.arange(30, dtype=float)
+    data = make_container(
+        np.column_stack((values, values[::-1], np.zeros_like(values))),
+        ["first", "second", "confidence"],
+    )
+
+    selected, weights = NonlinearFeatureSelector().select_features(
+        data,
+        min_samples=2,
+    )
+
+    assert len(selected) == 1
+    assert set(weights) == {"first", "second"}
+    assert all(weight > 0.0 for weight in weights.values())
 
 
 @pytest.mark.parametrize(
@@ -109,11 +233,11 @@ def test_selector_prunes_near_zero_coefficients_after_initial_fit(
         if line.startswith("DEBUG -  ")
     ]
     assert "(initial full set) | 0 | best (initial)" in table_rows[0]
-    assert "near-zero coefficients: noise_a (coefficient=0)" in table_rows[1]
-    assert "noise_b (coefficient=0)" in table_rows[1]
+    assert "near-zero weights: noise_a (weight=0)" in table_rows[1]
+    assert "noise_b (weight=0)" in table_rows[1]
     assert "|        1 |" in table_rows[1]
     assert (
-        "because all coefficients are close to zero" in diagnostic
+        "because all weights are close to zero" in diagnostic
     ) is all_close
 
 
@@ -145,11 +269,11 @@ def test_range_importance_keeps_rare_but_predictive_feature():
         "Feature selection table" in message for message in logger.messages
     )
     assert any(
-        "small_signal (importance=" in message and "range=" in message
+        "small_signal (weight=" in message
         for message in logger.messages
     )
     assert not any(
-        "rare_signal (importance=" in message for message in logger.messages
+        "rare_signal (weight=" in message for message in logger.messages
     )
 
 
@@ -453,17 +577,28 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
 ):
     calls = []
 
-    def fake_select(data, **kwargs):
+    def fake_select(selector, data, **kwargs):
         calls.append(kwargs)
-        return ["x"]
+        return ["x"], {"x": 1.0}
 
-    monkeypatch.setattr(pnode_module, "select_features", fake_select)
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
     node = make_feature_node(
         PNodeFeatureSelection,
         name="feature_pnode_test",
         space_class="cognitive_nodes.space.CentroidPointBasedSpace",
         history_size=20,
         feature_selection_min_samples=2,
+        feature_selector_parameters={"alpha": 0.03, "max_iter": 500},
+    )
+    assert node.feature_selector.alpha == pytest.approx(0.03)
+    assert node.feature_selector.max_iter == 500
+    assert (
+        node.get_duplicate_parameters()["feature_selector_class"]
+        == "cognitive_nodes.feature_selection.LassoFeatureSelector"
     )
 
     for value in range(4):
@@ -478,6 +613,7 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     assert calls[0]["excluded_feature_sets"] == []
     assert calls[0]["preferred_feature_labels"] is None
     assert node.space.feature_labels == ["x"]
+    assert node.feature_selection_weights == {"x": 1.0}
     assert node._feature_selection_reference_confidence == pytest.approx(0.5)
     duplicate_parameters = node.get_duplicate_parameters()
     assert duplicate_parameters["feature_selection_features"] == ["x"]
@@ -531,11 +667,16 @@ def test_pnode_can_reselect_when_band_crossing_adds_or_removes_features(
     results = [["x"], ["x", "y"], ["x"]]
     calls = []
 
-    def fake_select(data, **kwargs):
+    def fake_select(selector, data, **kwargs):
         calls.append(data.size)
-        return results[len(calls) - 1]
+        selected = results[len(calls) - 1]
+        return selected, {label: 1.0 for label in selected}
 
-    monkeypatch.setattr(pnode_module, "select_features", fake_select)
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
     node = make_feature_node(
         PNodeFeatureSelection,
         name="feature_pnode_rearm_test",
@@ -573,11 +714,15 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
 ):
     calls = []
 
-    def fake_select(data, **kwargs):
+    def fake_select(selector, data, **kwargs):
         calls.append(kwargs)
-        return ["x"]
+        return ["x"], {"x": 1.0}
 
-    monkeypatch.setattr(goal_module, "select_features", fake_select)
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
     goal = make_feature_node(
         GoalLearnedSpaceFeatureSelection,
         name="feature_goal_test",
