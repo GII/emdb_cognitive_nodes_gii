@@ -6,6 +6,7 @@ import pytest
 from core.container import Container
 from cognitive_nodes import goal as goal_module
 from cognitive_nodes import pnode as pnode_module
+from cognitive_nodes import feature_selection as feature_selection_module
 from cognitive_nodes.feature_selection import (
     FeatureSelectionNotReady,
     select_features,
@@ -34,7 +35,7 @@ class RecordingLogger:
         self.messages.append(message)
 
 
-def test_selector_removes_irrelevant_feature_with_duplicate_rows_grouped():
+def test_selector_handles_duplicate_feature_rows_in_grouped_validation():
     signal = np.linspace(-1.0, 1.0, 80)
     noise = np.random.default_rng(42).normal(size=len(signal))
     features = np.repeat(np.column_stack((signal, noise)), 2, axis=0)
@@ -54,11 +55,305 @@ def test_selector_removes_irrelevant_feature_with_duplicate_rows_grouped():
         logger=logger,
     )
 
-    assert selected == ["signal"]
-    assert any("Eliminating feature 'noise'" in message for message in logger.messages)
+    assert "signal" in selected
     assert any(
-        "Selected labels: ['signal']" in message for message in logger.messages
+        f"Selected labels: {{{','.join(selected)}}}" in message
+        for message in logger.messages
     )
+
+
+@pytest.mark.parametrize(
+    ("coefficients", "all_close"),
+    [
+        ((1.0, 0.0, 0.0), False),
+        ((0.0, 0.0, 0.0), True),
+    ],
+)
+def test_selector_prunes_near_zero_coefficients_after_initial_fit(
+    monkeypatch, coefficients, all_close
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.asarray(coefficients[: x.shape[1]])
+            return self
+
+        def predict(self, x):
+            return np.zeros(len(x))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(30, dtype=float)
+    data = make_container(
+        np.column_stack(
+            (values, values * 2.0, values * -1.0, np.zeros_like(values))
+        ),
+        ["signal", "noise_a", "noise_b", "confidence"],
+    )
+    logger = RecordingLogger()
+
+    selected = select_features(
+        data,
+        min_samples=2,
+        random_seed=0,
+        logger=logger,
+    )
+
+    assert selected == ["signal"]
+    assert len(logger.messages) == 1
+    diagnostic = logger.messages[0]
+    table_rows = [
+        line
+        for line in diagnostic.splitlines()
+        if line.startswith("DEBUG -  ")
+    ]
+    assert "(initial full set) | 0 | best (initial)" in table_rows[0]
+    assert "near-zero coefficients: noise_a (coefficient=0)" in table_rows[1]
+    assert "noise_b (coefficient=0)" in table_rows[1]
+    assert "|        1 |" in table_rows[1]
+    assert (
+        "because all coefficients are close to zero" in diagnostic
+    ) is all_close
+
+
+def test_range_importance_keeps_rare_but_predictive_feature():
+    rare_signal = np.concatenate((np.zeros(180), np.ones(20)))
+    small_signal = np.linspace(-1.0, 1.0, len(rare_signal))
+    target = 5.0 * rare_signal
+    data = make_container(
+        np.column_stack((rare_signal, small_signal, target)),
+        ["rare_signal", "small_signal", "confidence"],
+    )
+    logger = RecordingLogger()
+
+    selected = select_features(
+        data,
+        alpha=0.001,
+        validation_split=0.2,
+        min_samples=20,
+        random_seed=0,
+        logger=logger,
+    )
+
+    interquartile_range = (
+        np.percentile(rare_signal, 75) - np.percentile(rare_signal, 25)
+    )
+    assert interquartile_range == 0.0
+    assert "rare_signal" in selected
+    assert any(
+        "Feature selection table" in message for message in logger.messages
+    )
+    assert any(
+        "small_signal (importance=" in message and "range=" in message
+        for message in logger.messages
+    )
+    assert not any(
+        "rare_signal (importance=" in message for message in logger.messages
+    )
+
+
+def test_selector_keeps_subset_with_best_error_not_smallest_within_tolerance(
+    monkeypatch,
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.array([10.0, 0.1])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            mse = 1.0 if x.shape[1] == 2 else 1.05
+            return np.full(len(x), np.sqrt(mse))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(40, dtype=float)
+    data = make_container(
+        np.column_stack((values, values[::-1], np.zeros_like(values))),
+        ["strong", "weak", "confidence"],
+    )
+    logger = RecordingLogger()
+
+    selected = select_features(
+        data,
+        error_tolerance=0.1,
+        min_samples=2,
+        random_seed=0,
+        logger=logger,
+    )
+
+    assert selected == ["strong", "weak"]
+    assert any(
+        "within tolerance; keep best" in message
+        for message in logger.messages
+    )
+
+
+def test_selector_prefers_smaller_subset_for_close_validation_errors(
+    monkeypatch,
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.array([10.0, 0.1])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            mse = 1.0 if x.shape[1] == 2 else 1.000001
+            return np.full(len(x), np.sqrt(mse))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(40, dtype=float)
+    data = make_container(
+        np.column_stack((values, values[::-1], np.zeros_like(values))),
+        ["strong", "weak", "confidence"],
+    )
+    logger = RecordingLogger()
+
+    selected = select_features(
+        data,
+        error_tolerance=0.0,
+        min_samples=2,
+        random_seed=0,
+        logger=logger,
+    )
+
+    assert selected == ["strong"]
+    assert len(logger.messages) == 1
+    assert "\nDEBUG - Feature selection table:" in logger.messages[0]
+    assert any(
+        "close error; prefer smaller subset" in message
+        for message in logger.messages
+    )
+
+
+def test_selector_chooses_next_best_subset_when_best_is_recently_failed(
+    monkeypatch,
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.array([3.0, 2.0, 1.0])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            mse = {3: 1.0, 2: 1.01, 1: 1.1}[x.shape[1]]
+            return np.full(len(x), np.sqrt(mse))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(40, dtype=float)
+    data = make_container(
+        np.column_stack(
+            (values, values[::-1], np.roll(values, 2), np.zeros_like(values))
+        ),
+        ["a", "b", "c", "confidence"],
+    )
+
+    selected = select_features(
+        data,
+        error_tolerance=0.2,
+        min_samples=2,
+        excluded_feature_sets=[["a", "b", "c"]],
+    )
+
+    assert selected == ["a", "b"]
+
+
+def test_selector_falls_back_when_all_eligible_sets_are_recent_failures(
+    monkeypatch,
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.array([10.0, 0.1])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            mse = 1.0 if x.shape[1] == 2 else 1.05
+            return np.full(len(x), np.sqrt(mse))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(40, dtype=float)
+    data = make_container(
+        np.column_stack((values, values[::-1], np.zeros_like(values))),
+        ["strong", "weak", "confidence"],
+    )
+    logger = RecordingLogger()
+
+    selected = select_features(
+        data,
+        error_tolerance=0.1,
+        min_samples=2,
+        excluded_feature_sets=[["strong", "weak"], ["strong"]],
+        logger=logger,
+    )
+
+    assert selected == ["strong", "weak"]
+    assert any(
+        "all eligible subsets were recent failures" in message
+        for message in logger.messages
+    )
+
+
+@pytest.mark.parametrize(
+    ("challenger_mse", "expected"),
+    [(0.70, ["b"]), (0.74, ["a"])],
+)
+def test_selector_keeps_incumbent_unless_challenger_exceeds_margin(
+    monkeypatch, challenger_mse, expected
+):
+    class ControlledLasso:
+        def __init__(self, alpha, max_iter):
+            self.alpha = alpha
+
+        def fit(self, x, y):
+            self.coef_ = np.array([0.1, 10.0])[: x.shape[1]]
+            return self
+
+        def predict(self, x):
+            if x.shape[1] == 2:
+                mse = 0.8
+            elif np.mean(x) > 50.0:
+                mse = challenger_mse
+            else:
+                mse = 0.76
+            return np.full(len(x), np.sqrt(mse))
+
+    monkeypatch.setattr(feature_selection_module, "Lasso", ControlledLasso)
+    values = np.arange(40, dtype=float)
+    data = make_container(
+        np.column_stack((values, values + 100.0, np.zeros_like(values))),
+        ["a", "b", "confidence"],
+    )
+
+    selected = select_features(
+        data,
+        error_tolerance=0.1,
+        min_samples=2,
+        preferred_feature_labels=["a"],
+        preferred_improvement_margin=0.05,
+    )
+
+    assert selected == expected
+
+
+def test_failed_feature_set_buffer_keeps_two_recent_unique_sets():
+    failed_sets = []
+    for labels in (["a"], ["b"], ["c"], ["b"]):
+        failed_sets = feature_selection_module.remember_failed_feature_set(
+            failed_sets,
+            labels,
+        )
+
+    assert failed_sets == [["c"], ["b"]]
 
 
 def test_selector_rejects_data_without_distinct_feature_rows():
@@ -159,7 +454,7 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     calls = []
 
     def fake_select(data, **kwargs):
-        calls.append(data.size)
+        calls.append(kwargs)
         return ["x"]
 
     monkeypatch.setattr(pnode_module, "select_features", fake_select)
@@ -180,6 +475,8 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     node.success_rate = 0.5
     node._update_feature_selection()
     assert len(calls) == 1
+    assert calls[0]["excluded_feature_sets"] == []
+    assert calls[0]["preferred_feature_labels"] is None
     assert node.space.feature_labels == ["x"]
     assert node._feature_selection_reference_confidence == pytest.approx(0.5)
     duplicate_parameters = node.get_duplicate_parameters()
@@ -193,6 +490,8 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     node.success_rate = 0.625
     node._update_feature_selection()
     assert len(calls) == 2
+    assert calls[1]["preferred_feature_labels"] == ["x"]
+    assert calls[1]["preferred_improvement_margin"] == pytest.approx(0.05)
     assert node._feature_selection_reference_confidence == pytest.approx(0.625)
     assert node.space.feature_labels == ["x"]
 
@@ -203,6 +502,10 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     node.success_rate = 0.46
     node._update_feature_selection()
     assert len(calls) == 3
+    assert calls[2]["excluded_feature_sets"] == [["x"]]
+    assert node.feature_selection_failed_sets == [["x"]]
+    duplicate_parameters = node.get_duplicate_parameters()
+    assert duplicate_parameters["feature_selection_failed_sets"] == [["x"]]
     assert node._feature_selection_reference_confidence == pytest.approx(0.46)
 
     node._update_feature_selection()
@@ -271,7 +574,7 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     calls = []
 
     def fake_select(data, **kwargs):
-        calls.append(data.size)
+        calls.append(kwargs)
         return ["x"]
 
     monkeypatch.setattr(goal_module, "select_features", fake_select)
@@ -294,6 +597,7 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     goal.confidence = 0.2
     goal._update_feature_selection()
     assert len(calls) == 1
+    assert calls[0]["excluded_feature_sets"] == []
     assert goal.space.feature_labels == ["x"]
     assert goal._feature_selection_reference_confidence == pytest.approx(0.2)
 
@@ -304,6 +608,7 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     goal.confidence = 0.251
     goal._update_feature_selection()
     assert len(calls) == 2
+    assert calls[1]["preferred_feature_labels"] == ["x"]
     assert goal._feature_selection_reference_confidence == pytest.approx(0.251)
 
     goal.confidence = 0.19
@@ -313,6 +618,10 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     goal.confidence = 0.18
     goal._update_feature_selection()
     assert len(calls) == 3
+    assert calls[2]["excluded_feature_sets"] == [["x"]]
+    assert goal.feature_selection_failed_sets == [["x"]]
+    duplicate_parameters = goal.get_duplicate_parameters()
+    assert duplicate_parameters["feature_selection_failed_sets"] == [["x"]]
     assert goal._feature_selection_reference_confidence == pytest.approx(0.18)
 
     goal.confidence = 0.019

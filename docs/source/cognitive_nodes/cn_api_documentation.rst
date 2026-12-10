@@ -147,6 +147,22 @@ confidence falls below one tenth of the initial trigger, all features are
 restored. The band multipliers, restore ratio, and LASSO settings can be
 overridden in the experiment connector parameters.
 
+The selector retains the evaluated subset with the lowest validation MSE;
+numerically close errors (as determined by ``numpy.isclose``) prefer the
+smaller subset. INFO logs include a compact table of each evaluated subset's
+size, features removed to obtain that subset, validation MSE for that subset,
+and selection decision.
+After fitting the full feature set, features with coefficients close to zero
+are removed together before one-at-a-time elimination. If every coefficient is
+close to zero, one feature with the greatest coefficient-times-range
+importance is retained so the candidate set remains nonempty.
+On downward-confidence reselection, the current feature set is added to a
+two-entry recent-failure buffer and buffered sets are skipped when choosing the
+best evaluated subset. On upward-confidence reselection, the current set is
+kept unless an alternative reduces validation MSE by more than half the
+configured error tolerance. If every eligible candidate is buffered, the best
+available candidate is selected so the buffer cannot permanently block a set.
+
 All samples remain stored with their original feature columns. Spaces project
 queries onto the active features, refit SVM/ANN models after a projection
 change, and keep a bounded cache of fitted models by feature set.

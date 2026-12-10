@@ -10,6 +10,7 @@ from core.cognitive_node import CognitiveNode
 from cognitive_nodes.space import PointBasedSpace
 from cognitive_nodes.feature_selection import (
     FeatureSelectionNotReady,
+    remember_failed_feature_set,
     select_features,
 )
 from core.container import Container, consolidate_containers
@@ -595,6 +596,7 @@ class PNodeFeatureSelection(PNode):
         feature_selection_model_cache_size=4,
         feature_selection_features=None,
         feature_selection_reference_confidence=None,
+        feature_selection_failed_sets=None,
         space_parameters=None,
         **params,
     ):
@@ -652,6 +654,12 @@ class PNodeFeatureSelection(PNode):
         self.feature_selection_min_samples = feature_selection_min_samples
         self.feature_selection_model_cache_size = feature_selection_model_cache_size
         self.feature_selection_features = feature_selection_features
+        self.feature_selection_failed_sets = []
+        for failed_set in feature_selection_failed_sets or []:
+            self.feature_selection_failed_sets = remember_failed_feature_set(
+                self.feature_selection_failed_sets,
+                failed_set,
+            )
         self._feature_selection_space_parameters = dict(space_parameters)
         self._feature_selection_has_run = feature_selection_features is not None
         self._feature_selection_reference_confidence = (
@@ -675,12 +683,15 @@ class PNodeFeatureSelection(PNode):
             feature_selection_min_samples=feature_selection_min_samples,
             feature_selection_model_cache_size=feature_selection_model_cache_size,
             feature_selection_features=feature_selection_features,
+            feature_selection_failed_sets=(
+                list(self.feature_selection_failed_sets)
+            ),
             feature_selection_reference_confidence=(
                 self._feature_selection_reference_confidence
             ),
         )
 
-    def _select_active_features(self):
+    def _select_active_features(self, preferred_feature_labels=None):
         data = self.space.data_container
         if data is None or len(data) < self.feature_selection_min_samples:
             sample_count = len(data) if data is not None else 0
@@ -699,6 +710,11 @@ class PNodeFeatureSelection(PNode):
                 error_tolerance=self.feature_selection_error_tolerance,
                 min_samples=self.feature_selection_min_samples,
                 random_seed=getattr(self, "random_seed", 0),
+                excluded_feature_sets=self.feature_selection_failed_sets,
+                preferred_feature_labels=preferred_feature_labels,
+                preferred_improvement_margin=(
+                    self.feature_selection_error_tolerance * 0.5
+                ),
                 logger=self.get_logger(),
             )
         except FeatureSelectionNotReady as error:
@@ -730,6 +746,17 @@ class PNodeFeatureSelection(PNode):
             f"available labels: {self.space.data_feature_labels}."
         )
         return True
+
+    def _remember_failed_feature_set(self):
+        self.feature_selection_failed_sets = remember_failed_feature_set(
+            self.feature_selection_failed_sets,
+            self.space.feature_labels,
+        )
+        self.register_duplicate_parameters(
+            feature_selection_failed_sets=(
+                list(self.feature_selection_failed_sets)
+            )
+        )
 
     def _update_feature_selection(self):
         if not self.space or self.feature_selection_trigger == 0.0:
@@ -800,7 +827,13 @@ class PNodeFeatureSelection(PNode):
                     f"{direction} its reselection band boundary {boundary:.3f} "
                     f"(reference={reference:.3f}); re-running feature selection."
                 )
-                self._select_active_features()
+                if direction == "below":
+                    self._remember_failed_feature_set()
+                    self._select_active_features()
+                else:
+                    self._select_active_features(
+                        preferred_feature_labels=list(self.space.feature_labels)
+                    )
 
     def add_points(self, points, confidences):
         result = super().add_points(points, confidences)

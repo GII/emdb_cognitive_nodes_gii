@@ -1817,7 +1817,7 @@ class ANNSpace(PointBasedSpace):
         self._train(
             self.members,
             memberships,
-            epochs=max(self.bootstrap_updates, 5),
+            epochs=max(self.bootstrap_updates*2, 20), # Train for more epochs to adapt to new features, the risk of overfitting is mitigated with early stopping and validation.
             validation_split=validation_split,
             sample_weights=weights,
             verbose=1,
