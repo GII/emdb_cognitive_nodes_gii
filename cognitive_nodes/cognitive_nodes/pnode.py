@@ -588,6 +588,9 @@ class PNodeFeatureSelection(PNode):
         feature_selection_reselect_up_ratio=1.25,
         feature_selection_reselect_down_ratio=0.75,
         feature_selection_restore_ratio=0.1,
+        feature_selection_stagnation_window=100,
+        feature_selection_stagnation_count=0,
+        min_confidence=0.84,
         feature_selection_target_column="confidence",
         feature_selection_validation_split=0.2,
         feature_selection_error_tolerance=0.1,
@@ -612,6 +615,15 @@ class PNodeFeatureSelection(PNode):
         if not 0.0 < feature_selection_reselect_down_ratio < 1.0:
             raise ValueError(
                 "feature_selection_reselect_down_ratio must be between 0 and 1"
+            )
+        if feature_selection_stagnation_window < 1:
+            raise ValueError("feature_selection_stagnation_window must be at least 1")
+        if not 0.0 <= min_confidence <= 1.0:
+            raise ValueError("min_confidence must be between 0 and 1")
+        if not 0 <= feature_selection_stagnation_count < feature_selection_stagnation_window:
+            raise ValueError(
+                "feature_selection_stagnation_count must be non-negative and "
+                "less than feature_selection_stagnation_window"
             )
         if not 0.0 < feature_selection_validation_split < 1.0:
             raise ValueError("feature_selection_validation_split must be between 0 and 1")
@@ -650,6 +662,9 @@ class PNodeFeatureSelection(PNode):
         self.feature_selection_reselect_up_ratio = feature_selection_reselect_up_ratio
         self.feature_selection_reselect_down_ratio = feature_selection_reselect_down_ratio
         self.feature_selection_restore_ratio = feature_selection_restore_ratio
+        self.feature_selection_stagnation_window = feature_selection_stagnation_window
+        self.feature_selection_stagnation_count = feature_selection_stagnation_count
+        self.min_confidence = min_confidence
         self.feature_selection_target_column = feature_selection_target_column
         self.feature_selection_validation_split = feature_selection_validation_split
         self.feature_selection_error_tolerance = feature_selection_error_tolerance
@@ -682,6 +697,9 @@ class PNodeFeatureSelection(PNode):
             feature_selection_reselect_up_ratio=feature_selection_reselect_up_ratio,
             feature_selection_reselect_down_ratio=feature_selection_reselect_down_ratio,
             feature_selection_restore_ratio=feature_selection_restore_ratio,
+            feature_selection_stagnation_window=feature_selection_stagnation_window,
+            feature_selection_stagnation_count=feature_selection_stagnation_count,
+            min_confidence=min_confidence,
             feature_selection_target_column=feature_selection_target_column,
             feature_selection_validation_split=feature_selection_validation_split,
             feature_selection_error_tolerance=feature_selection_error_tolerance,
@@ -765,6 +783,12 @@ class PNodeFeatureSelection(PNode):
             )
         )
 
+    def _set_feature_selection_stagnation_count(self, count):
+        self.feature_selection_stagnation_count = count
+        self.register_duplicate_parameters(
+            feature_selection_stagnation_count=count
+        )
+
     def _update_feature_selection(self):
         if not self.space or self.feature_selection_trigger == 0.0:
             return
@@ -782,10 +806,12 @@ class PNodeFeatureSelection(PNode):
                 )
                 if self._select_active_features():
                     self._feature_selection_has_run = True
+                    self._set_feature_selection_stagnation_count(0)
             return
 
         is_reduced = self.space.feature_labels != all_features
         if is_reduced and confidence < trigger * self.feature_selection_restore_ratio:
+            self._set_feature_selection_stagnation_count(0)
             self.space.set_feature_labels(
                 all_features,
                 validation_split=self.feature_selection_validation_split,
@@ -808,6 +834,7 @@ class PNodeFeatureSelection(PNode):
                 f"threshold {trigger * self.feature_selection_restore_ratio:.3f}."
             )
         elif confidence < trigger * self.feature_selection_restore_ratio:
+            self._set_feature_selection_stagnation_count(0)
             self._feature_selection_has_run = False
             self._feature_selection_reference_confidence = None
             self.feature_selection_features = None
@@ -819,6 +846,7 @@ class PNodeFeatureSelection(PNode):
             reference = self._feature_selection_reference_confidence
             if reference is None:
                 self._feature_selection_reference_confidence = confidence
+                self._set_feature_selection_stagnation_count(0)
                 self.register_duplicate_parameters(
                     feature_selection_reference_confidence=confidence
                 )
@@ -829,6 +857,7 @@ class PNodeFeatureSelection(PNode):
             if confidence >= upper_band or confidence <= lower_band:
                 direction = "above" if confidence >= upper_band else "below"
                 boundary = upper_band if direction == "above" else lower_band
+                self._set_feature_selection_stagnation_count(0)
                 self.get_logger().info(
                     f"DEBUG - P-Node {self.name} confidence {confidence:.3f} is "
                     f"{direction} its reselection band boundary {boundary:.3f} "
@@ -841,6 +870,27 @@ class PNodeFeatureSelection(PNode):
                     self._select_active_features(
                         preferred_feature_labels=list(self.space.feature_labels)
                     )
+            elif confidence >= self.min_confidence:
+                self._set_feature_selection_stagnation_count(0)
+            else:
+                self._set_feature_selection_stagnation_count(
+                    self.feature_selection_stagnation_count + 1
+                )
+                if (
+                    self.feature_selection_stagnation_count
+                    >= self.feature_selection_stagnation_window
+                ):
+                    self.get_logger().info(
+                        f"DEBUG - P-Node {self.name} confidence {confidence:.3f} "
+                        f"remained below min_confidence "
+                        f"{self.min_confidence:.3f} without crossing a "
+                        "reselection band for "
+                        f"{self.feature_selection_stagnation_window} messages; "
+                        "treating as decline."
+                    )
+                    self._remember_failed_feature_set()
+                    self._set_feature_selection_stagnation_count(0)
+                    self._select_active_features()
 
     def add_points(self, points, confidences):
         result = super().add_points(points, confidences)

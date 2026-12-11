@@ -66,6 +66,44 @@ def test_selector_handles_duplicate_feature_rows_in_grouped_validation():
     )
 
 
+def test_balanced_validation_mse_equalizes_confidence_classes():
+    targets = np.concatenate((np.ones(90), -np.ones(10)))
+    predictions = np.ones_like(targets)
+
+    error = feature_selection_module._class_balanced_mse(
+        predictions,
+        targets,
+    )
+
+    assert error == pytest.approx(2.0)
+    assert np.mean((predictions - targets) ** 2) == pytest.approx(0.4)
+
+
+def test_stratified_validation_split_keeps_duplicate_groups():
+    distinct_features = np.arange(100, dtype=float).reshape(-1, 1)
+    features = np.repeat(distinct_features, 2, axis=0)
+    targets = np.repeat(
+        np.concatenate((np.ones(90), -np.ones(10))),
+        2,
+    )
+    _, groups = np.unique(features, axis=0, return_inverse=True)
+
+    train_indexes, validation_indexes = (
+        feature_selection_module._grouped_validation_split(
+            features,
+            targets,
+            groups,
+            validation_split=0.2,
+            random_seed=17,
+        )
+    )
+
+    assert set(targets[train_indexes] > 0.0) == {False, True}
+    assert set(targets[validation_indexes] > 0.0) == {False, True}
+    assert not set(groups[train_indexes]) & set(groups[validation_indexes])
+    assert len(validation_indexes) / len(targets) == pytest.approx(0.2)
+
+
 def test_lasso_selector_returns_features_and_dataset_weights(monkeypatch):
     class ControlledLasso:
         def __init__(self, alpha, max_iter):
@@ -709,6 +747,52 @@ def test_pnode_can_reselect_when_band_crossing_adds_or_removes_features(
     assert duplicate_parameters["feature_selection_features"] == ["x"]
 
 
+def test_pnode_stagnation_reselects_as_decline_below_min_confidence(
+    make_feature_node, monkeypatch
+):
+    calls = []
+
+    def fake_select(selector, data, **kwargs):
+        calls.append(kwargs)
+        return ["x"], {"x": 1.0}
+
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
+    node = make_feature_node(
+        PNodeFeatureSelection,
+        name="feature_pnode_stagnation_test",
+        space_class="cognitive_nodes.space.CentroidPointBasedSpace",
+        history_size=20,
+        feature_selection_min_samples=2,
+        feature_selection_stagnation_window=3,
+    )
+    for value in range(4):
+        node.add_points(
+            make_container([[value, value * 0.1]], ["x", "y"], "positive"),
+            np.array([1.0]),
+        )
+
+    node.success_rate = 0.5
+    node._update_feature_selection()
+    assert node.min_confidence == pytest.approx(0.84)
+    for _ in range(2):
+        node._update_feature_selection()
+    assert len(calls) == 1
+
+    node._update_feature_selection()
+
+    assert len(calls) == 2
+    assert calls[1]["excluded_feature_sets"] == [["x"]]
+    assert node.feature_selection_failed_sets == [["x"]]
+    assert node.feature_selection_stagnation_count == 0
+    assert (
+        node.get_duplicate_parameters()["feature_selection_stagnation_count"] == 0
+    )
+
+
 def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     make_feature_node, monkeypatch
 ):
@@ -773,3 +857,46 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     goal._update_feature_selection()
     assert goal.space.feature_labels == ["x", "y"]
     assert goal._feature_selection_reference_confidence is None
+
+
+def test_goal_stagnation_reselects_as_decline_below_min_confidence(
+    make_feature_node, monkeypatch
+):
+    calls = []
+
+    def fake_select(selector, data, **kwargs):
+        calls.append(kwargs)
+        return ["x"], {"x": 1.0}
+
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
+    goal = make_feature_node(
+        GoalLearnedSpaceFeatureSelection,
+        name="feature_goal_stagnation_test",
+        space_class="cognitive_nodes.space.CentroidPointBasedSpace",
+        history_size=20,
+        min_confidence=0.8,
+        feature_selection_min_samples=2,
+        feature_selection_stagnation_window=3,
+    )
+    for value in range(4):
+        goal._add_points(
+            make_container([[value, value * 0.1]], ["x", "y"], "goal_state"),
+            np.array([1.0]),
+        )
+
+    goal.confidence = goal.feature_selection_trigger
+    goal._update_feature_selection()
+    for _ in range(2):
+        goal._update_feature_selection()
+    assert len(calls) == 1
+
+    goal._update_feature_selection()
+
+    assert len(calls) == 2
+    assert calls[1]["excluded_feature_sets"] == [["x"]]
+    assert goal.feature_selection_failed_sets == [["x"]]
+    assert goal.feature_selection_stagnation_count == 0

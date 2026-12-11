@@ -138,14 +138,20 @@ Optional feature selection
 
 ``PNodeFeatureSelection`` and ``GoalLearnedSpaceFeatureSelection`` are opt-in
 subclasses; the existing ``PNode`` and Goal classes keep their current behavior.
-They select active space features with grouped holdout LASSO when confidence
+They select active space features with the configured selector when confidence
 reaches a trigger. The P-Node trigger defaults to ``0.5``; the learned Goal
 trigger defaults to half of ``min_confidence``. After each successful
 selection, a new selection runs when confidence crosses above 1.25 times or
 below 0.75 times the confidence recorded at the previous selection. If
 confidence falls below one tenth of the initial trigger, all features are
-restored. The band multipliers, restore ratio, and LASSO settings can be
+restored. The band multipliers, restore ratio, and selector settings can be
 overridden in the experiment connector parameters.
+Stagnation also triggers a decline-style reselection: while confidence is
+below the learned threshold, if no confidence-band reselection occurs for
+``feature_selection_stagnation_window`` messages (default ``100``), the
+current feature set is added to the recent-failure buffer before selection.
+The P-Node learned threshold is ``min_confidence`` (default ``0.84``); Goals
+use their existing ``min_confidence`` setting.
 
 Feature-selection algorithms use the ``FeatureSelector`` interface. A selector
 class is supplied with ``feature_selector_class`` and its constructor options
@@ -166,11 +172,20 @@ features are left unexpanded. Its selector parameters are ``alpha``,
 ``n_knots``, ``degree``, ``max_iter``, and ``tol``. This additive model captures
 nonlinear single-feature effects, but not feature interactions.
 
-The selector retains the evaluated subset with the lowest validation MSE;
-numerically close errors (as determined by ``numpy.isclose``) prefer the
-smaller subset. INFO logs include a compact table of each evaluated subset's
-size, features removed to obtain that subset, validation MSE for that subset,
-and selection decision.
+Validation splits keep identical feature rows together. When both positive
+(``confidence > 0``) and non-positive confidence classes are present, the
+split is stratified by class and requires both classes in training and
+validation. If the duplicate groups make this impossible, selection waits for
+more data rather than evaluating a class-free holdout. Validation MSE is
+macro-averaged across the classes, so each class contributes equally regardless
+of its sample count; model fitting itself remains unchanged.
+
+The selector retains the evaluated subset with the lowest class-balanced
+validation MSE. Among subsets with numerically close errors (as determined by
+``numpy.isclose``), it prefers the smaller subset. INFO logs include a compact
+table of each evaluated subset's
+size, features removed to obtain that subset, class-balanced validation MSE
+for that subset, and selection decision.
 After fitting the full feature set, features with importance scores close to
 zero are removed together before one-at-a-time elimination. If every score is
 close to zero, one feature with the greatest importance is retained so the
@@ -178,9 +193,10 @@ candidate set remains nonempty.
 On downward-confidence reselection, the current feature set is added to a
 two-entry recent-failure buffer and buffered sets are skipped when choosing the
 best evaluated subset. On upward-confidence reselection, the current set is
-kept unless an alternative reduces validation MSE by more than half the
-configured error tolerance. If every eligible candidate is buffered, the best
-available candidate is selected so the buffer cannot permanently block a set.
+kept unless an alternative reduces class-balanced validation MSE by more than
+half the configured error tolerance. If every eligible candidate is buffered,
+the best available candidate is selected so the buffer cannot permanently
+block a set.
 
 All samples remain stored with their original feature columns. Spaces project
 queries onto the active features, refit SVM/ANN models after a projection
@@ -201,6 +217,8 @@ any desired selector parameters:
                 feature_selection_reselect_up_ratio: 1.25
                 feature_selection_reselect_down_ratio: 0.75
                 feature_selection_restore_ratio: 0.1
+                feature_selection_stagnation_window: 100
+                min_confidence: 0.84
                 feature_selector_class: cognitive_nodes.feature_selection.LassoFeatureSelector
                 feature_selector_parameters:
                     alpha: 0.01
@@ -215,6 +233,7 @@ any desired selector parameters:
                 feature_selection_reselect_up_ratio: 1.25
                 feature_selection_reselect_down_ratio: 0.75
                 feature_selection_validation_split: 0.2
+                feature_selection_stagnation_window: 100
                 feature_selector_class: cognitive_nodes.feature_selection.LassoFeatureSelector
                 feature_selector_parameters:
                     alpha: 0.01

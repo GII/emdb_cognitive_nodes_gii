@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 import logging
 import numpy as np
 from sklearn.linear_model import Lasso
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 from sklearn.preprocessing import SplineTransformer
 
 from core.container import Container
@@ -30,6 +30,117 @@ class FeatureSelectionNotReady(Exception):
     """Raised when a Container does not yet have enough distinct samples to select features."""
 
 
+def _class_balanced_mse(predictions, targets):
+    """Return macro-averaged MSE for positive and non-positive targets."""
+    predictions = np.asarray(predictions, dtype=float).reshape(-1)
+    targets = np.asarray(targets, dtype=float).reshape(-1)
+    if predictions.shape != targets.shape:
+        raise ValueError("Predictions and targets must have matching shapes")
+    class_labels = targets > 0.0
+    squared_errors = (predictions - targets) ** 2
+    class_errors = [
+        np.mean(squared_errors[class_labels == class_label])
+        for class_label in np.unique(class_labels)
+    ]
+    return float(np.mean(class_errors))
+
+
+def _grouped_validation_split(x, y, groups, validation_split, random_seed):
+    """Split duplicate feature groups while stratifying confidence signs."""
+    class_labels = y > 0.0
+    classes = np.unique(class_labels)
+    group_count = int(np.unique(groups).size)
+    if classes.size == 1:
+        splitter = GroupShuffleSplit(
+            n_splits=1,
+            test_size=validation_split,
+            random_state=random_seed,
+        )
+        return next(splitter.split(x, y, groups))
+
+    class_group_counts = [
+        np.unique(groups[class_labels == class_label]).size
+        for class_label in classes
+    ]
+    max_splits = min(group_count, *class_group_counts)
+    if max_splits < 2:
+        raise FeatureSelectionNotReady(
+            "Need at least two distinct feature groups for each confidence "
+            "class to create a stratified validation split"
+        )
+
+    smaller_split = min(validation_split, 1.0 - validation_split)
+    reciprocal = 1.0 / smaller_split
+    possible_splits = {
+        min(max_splits, max(2, int(np.floor(reciprocal)))),
+        min(max_splits, max(2, int(np.ceil(reciprocal)))),
+    }
+
+    def split_size_error(n_splits):
+        fold_fraction = 1.0 / n_splits
+        actual_validation_split = (
+            fold_fraction
+            if validation_split <= 0.5
+            else 1.0 - fold_fraction
+        )
+        return abs(actual_validation_split - validation_split)
+
+    n_splits = min(possible_splits, key=split_size_error)
+    splitter = StratifiedGroupKFold(
+        n_splits=n_splits,
+        shuffle=True,
+        random_state=random_seed,
+    )
+    all_indexes = np.arange(len(y))
+    global_class_proportions = np.asarray(
+        [np.mean(class_labels == class_label) for class_label in classes]
+    )
+    valid_splits = []
+    for fold_train, fold_validation in splitter.split(x, class_labels, groups):
+        if validation_split <= 0.5:
+            train_indexes, validation_indexes = fold_train, fold_validation
+        else:
+            train_indexes = fold_validation
+            validation_indexes = np.setdiff1d(all_indexes, train_indexes)
+
+        if (
+            np.unique(class_labels[train_indexes]).size != classes.size
+            or np.unique(class_labels[validation_indexes]).size != classes.size
+        ):
+            continue
+        validation_proportions = np.asarray(
+            [
+                np.mean(class_labels[validation_indexes] == class_label)
+                for class_label in classes
+            ]
+        )
+        class_balance_error = float(
+            np.sum(np.abs(validation_proportions - global_class_proportions))
+        )
+        size_error = abs(
+            len(validation_indexes) / len(y) - validation_split
+        )
+        valid_splits.append(
+            (
+                class_balance_error,
+                size_error,
+                train_indexes,
+                validation_indexes,
+            )
+        )
+
+    if not valid_splits:
+        raise FeatureSelectionNotReady(
+            "Could not place both confidence classes in training and "
+            "validation while keeping duplicate feature rows together"
+        )
+    _, _, train_indexes, validation_indexes = min(
+        valid_splits,
+        key=lambda split: (split[0], split[1]),
+    )
+    return train_indexes, validation_indexes
+
+
 def _run_feature_selection(
     selector,
     data: Container,
@@ -48,11 +159,15 @@ def _run_feature_selection(
 
     The target and candidate features are read by label from ``data``. Rows
     with non-finite target or feature values are ignored, and identical feature
-    rows are kept in the same validation split. At each elimination step the
-    selector's model is refitted and validation MSE is measured. The feature
-    with the lowest selector-provided weight is removed. The error tolerance
-    stops elimination when validation error grows too much. The subset with
-    the lowest validation MSE among the evaluated subsets is returned;
+    rows are kept in the same validation split. When both confidence classes
+    are present, the split is stratified by positive versus non-positive
+    confidence. Validation MSE is averaged equally across the classes so the
+    majority class cannot dominate subset selection. Models are still fit
+    using each selector's normal fitting behavior. At each elimination step,
+    the selector's model is refitted and the feature with the lowest
+    selector-provided weight is removed. The error tolerance stops elimination
+    when validation error grows too much. The subset with the lowest
+    class-balanced validation MSE among evaluated subsets is returned;
     subsets with numerically close errors prefer fewer features. After the
     initial fit, features with near-zero weights are pruned together.
     Recent failed sets can be excluded from selection. An incumbent feature
@@ -63,11 +178,11 @@ def _run_feature_selection(
     :type data: core.container.Container
     :param target_column: Label of the target column, defaults to ``"confidence"``.
     :type target_column: str
-    :param validation_split: Fraction of distinct feature rows held out for
-        validation, defaults to ``0.2``.
+    :param validation_split: Approximate fraction of distinct feature rows
+        held out for validation, defaults to ``0.2``.
     :type validation_split: float
-    :param error_tolerance: Relative increase over the best validation MSE
-        allowed during elimination, defaults to ``0.1``.
+    :param error_tolerance: Relative increase over the best class-balanced
+        validation MSE allowed during elimination, defaults to ``0.1``.
     :type error_tolerance: float
     :param min_samples: Minimum number of finite rows required, defaults to ``20``.
     :type min_samples: int
@@ -160,12 +275,13 @@ def _run_feature_selection(
         raise FeatureSelectionNotReady(
             "Need at least two distinct feature rows for grouped validation"
         )
-    splitter = GroupShuffleSplit(
-        n_splits=1,
-        test_size=validation_split,
-        random_state=random_seed,
+    train_indexes, validation_indexes = _grouped_validation_split(
+        x,
+        y,
+        groups,
+        validation_split,
+        random_seed,
     )
-    train_indexes, validation_indexes = next(splitter.split(x, y, groups))
     if train_indexes.size == 0 or validation_indexes.size == 0:
         raise FeatureSelectionNotReady(
             "Grouped validation did not produce both training and validation samples"
@@ -221,7 +337,10 @@ def _run_feature_selection(
             model,
             x[validation_indexes][:, active_indexes],
         )
-        error = float(np.mean((predictions - y[validation_indexes]) ** 2))
+        error = _class_balanced_mse(
+            predictions,
+            y[validation_indexes],
+        )
         if not np.isfinite(error):
             raise ValueError("Feature selector produced a non-finite validation error")
         evaluated_candidates.append((tuple(active_indexes), error))
@@ -399,13 +518,9 @@ def _run_feature_selection(
                         incumbent_model,
                         x[validation_indexes][:, preferred_feature_indexes]
                     )
-                    incumbent_result = float(
-                        np.mean(
-                            (
-                                incumbent_predictions
-                                - y[validation_indexes]
-                            ) ** 2
-                        )
+                    incumbent_result = _class_balanced_mse(
+                        incumbent_predictions,
+                        y[validation_indexes],
                     )
                     if not np.isfinite(incumbent_result):
                         raise ValueError(
@@ -464,11 +579,15 @@ def _run_feature_selection(
             f"finite_rows={len(y)}, distinct_rows={group_count}, "
             f"train_rows={len(train_indexes)}, "
             f"validation_rows={len(validation_indexes)}, "
+            f"validation_positive="
+            f"{int(np.count_nonzero(y[validation_indexes] > 0.0))}, "
+            f"validation_non_positive="
+            f"{int(np.count_nonzero(y[validation_indexes] <= 0.0))}, "
             f"validation_split={validation_split}, "
             f"error_tolerance={error_tolerance}, random_seed={random_seed}.",
             "DEBUG - Feature selection table: "
             "step | subset n | lowest-weight feature(s) removed "
-            "| validation MSE | decision",
+            "| class-balanced validation MSE | decision",
         ]
         for step, (subset_size, removed, error, decision) in enumerate(
             evaluation_rows, start=1
