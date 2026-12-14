@@ -1575,8 +1575,6 @@ class GoalLearnedSpaceFeatureSelection(GoalLearnedSpace):
         self._feature_selection_has_run = feature_selection_features is not None
         self._feature_selection_reference_confidence = (
             feature_selection_reference_confidence
-            if feature_selection_reference_confidence is not None
-            else (trigger if feature_selection_features is not None else None)
         )
         self.register_duplicate_parameters(
             feature_selection_trigger=feature_selection_trigger,
@@ -1600,6 +1598,16 @@ class GoalLearnedSpaceFeatureSelection(GoalLearnedSpace):
                 self._feature_selection_reference_confidence
             ),
         )
+
+    def get_duplicate_parameters(self, include_neighbors=True):
+        """Reset the clone's selection baseline while keeping its active labels."""
+        parameters = super().get_duplicate_parameters(include_neighbors)
+        parameters.update(
+            feature_selection_stagnation_count=0,
+            feature_selection_failed_sets=[],
+            feature_selection_reference_confidence=None,
+        )
+        return parameters
 
     def _select_active_features(self, preferred_feature_labels=None):
         data = self.space.data_container
@@ -1682,13 +1690,23 @@ class GoalLearnedSpaceFeatureSelection(GoalLearnedSpace):
         all_features = self.space.data_feature_labels
         if not all_features:
             return
-        if not self._feature_selection_has_run:
+        if (
+            not self._feature_selection_has_run
+            or self._feature_selection_reference_confidence is None
+        ):
             if confidence >= trigger:
                 self.get_logger().info(
                     f"DEBUG - Goal {self.name} confidence {confidence:.3f} "
-                    f"reached initial selection trigger {trigger:.3f}."
+                    f"reached feature-selection trigger {trigger:.3f}."
                 )
-                if self._select_active_features():
+                preferred_feature_labels = (
+                    list(self.space.feature_labels)
+                    if self.feature_selection_features is not None
+                    else None
+                )
+                if self._select_active_features(
+                    preferred_feature_labels=preferred_feature_labels
+                ):
                     self._feature_selection_has_run = True
                     self._set_feature_selection_stagnation_count(0)
             return

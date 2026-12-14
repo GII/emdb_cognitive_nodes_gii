@@ -679,7 +679,7 @@ def test_pnode_reselects_after_confidence_crosses_bands_in_either_direction(
     assert calls[2]["excluded_feature_sets"] == [["x"]]
     assert node.feature_selection_failed_sets == [["x"]]
     duplicate_parameters = node.get_duplicate_parameters()
-    assert duplicate_parameters["feature_selection_failed_sets"] == [["x"]]
+    assert duplicate_parameters["feature_selection_failed_sets"] == []
     assert node._feature_selection_reference_confidence == pytest.approx(0.46)
 
     node._update_feature_selection()
@@ -850,7 +850,7 @@ def test_goal_reselects_after_confidence_crosses_bands_in_either_direction(
     assert calls[2]["excluded_feature_sets"] == [["x"]]
     assert goal.feature_selection_failed_sets == [["x"]]
     duplicate_parameters = goal.get_duplicate_parameters()
-    assert duplicate_parameters["feature_selection_failed_sets"] == [["x"]]
+    assert duplicate_parameters["feature_selection_failed_sets"] == []
     assert goal._feature_selection_reference_confidence == pytest.approx(0.18)
 
     goal.confidence = 0.019
@@ -900,3 +900,78 @@ def test_goal_stagnation_reselects_as_decline_below_min_confidence(
     assert calls[1]["excluded_feature_sets"] == [["x"]]
     assert goal.feature_selection_failed_sets == [["x"]]
     assert goal.feature_selection_stagnation_count == 0
+
+
+@pytest.mark.parametrize(
+    "node_class, trigger, confidence_attribute",
+    [
+        (PNodeFeatureSelection, 0.5, "success_rate"),
+        (GoalLearnedSpaceFeatureSelection, 0.2, "confidence"),
+    ],
+)
+def test_duplicate_restarts_feature_selection_from_inherited_labels(
+    make_feature_node,
+    monkeypatch,
+    node_class,
+    trigger,
+    confidence_attribute,
+):
+    calls = []
+
+    def fake_select(selector, data, **kwargs):
+        calls.append(kwargs)
+        return ["x"], {"x": 1.0}
+
+    monkeypatch.setattr(
+        feature_selection_module.LassoFeatureSelector,
+        "select_features",
+        fake_select,
+    )
+    source = make_feature_node(
+        node_class,
+        name=f"feature_{confidence_attribute}_source",
+        space_class="cognitive_nodes.space.CentroidPointBasedSpace",
+        space_parameters={"active_feature_labels": ["x"]},
+        feature_selection_features=["x"],
+        feature_selection_reference_confidence=0.9,
+        feature_selection_failed_sets=[["y"]],
+        feature_selection_stagnation_count=2,
+        feature_selection_trigger=trigger,
+        feature_selection_min_samples=2,
+        min_confidence=0.4,
+    )
+
+    duplicate_parameters = source.get_duplicate_parameters()
+    assert duplicate_parameters["feature_selection_features"] == ["x"]
+    assert duplicate_parameters["space_parameters"]["active_feature_labels"] == [
+        "x"
+    ]
+    assert duplicate_parameters["feature_selection_reference_confidence"] is None
+    assert duplicate_parameters["feature_selection_failed_sets"] == []
+    assert duplicate_parameters["feature_selection_stagnation_count"] == 0
+
+    duplicate_parameters["name"] = f"feature_{confidence_attribute}_duplicate"
+    duplicate = make_feature_node(node_class, **duplicate_parameters)
+    duplicate.space.add_point(
+        make_container(
+            [[0.0, 0.0], [1.0, 0.1], [2.0, 0.2], [3.0, 0.3]],
+            ["x", "y"],
+            "duplicate_data",
+        ),
+        np.array([1.0, -1.0, 1.0, -1.0]),
+    )
+
+    setattr(duplicate, confidence_attribute, trigger * 0.01)
+    duplicate._update_feature_selection()
+    assert calls == []
+    assert duplicate.space.feature_labels == ["x"]
+    assert duplicate._feature_selection_reference_confidence is None
+
+    setattr(duplicate, confidence_attribute, trigger)
+    duplicate._update_feature_selection()
+    assert len(calls) == 1
+    assert calls[0]["preferred_feature_labels"] == ["x"]
+    assert calls[0]["excluded_feature_sets"] == []
+    assert duplicate._feature_selection_reference_confidence == pytest.approx(
+        trigger
+    )
