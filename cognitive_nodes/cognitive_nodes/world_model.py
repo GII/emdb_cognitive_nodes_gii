@@ -1,3 +1,4 @@
+import time
 import rclpy
 import numpy as np
 from copy import deepcopy
@@ -9,9 +10,11 @@ from cognitive_nodes.deliberative_model import DeliberativeModel, Learner, ANNLe
 from cognitive_nodes.episodic_buffer import EpisodicBuffer
 from simulators.scenarios_2D import SimpleScenario, EntityType
 from core.utils import class_from_classname
+from core.container import Container
 
 
 from cognitive_node_interfaces.msg import SuccessRate, Perception
+from core_interfaces.msg import Container as ContainerMsg
 
 
 
@@ -207,6 +210,195 @@ class WorldModelLearned(WorldModel):
 
     
     
+class WorldModelLearnedPolicies(WorldModelLearned):
+    """
+    WorldModelLearnedPolicies class: the learned world model (:class:`WorldModelLearned`) for a robot that acts by executing
+    policies of the LTM as a whole (e.g. fruit_serve), where the action of an episode is the policy that was executed.
+
+    It works as :class:`WorldModelLearned`: the episodes that the cognitive process publishes go to the episodic buffer (the
+    main part trains the learner, the secondary part tests it), an :class:`cognitive_nodes.deliberative_model.ANNLearner`
+    learns from them, and the evaluator measures its error on the test episodes, which sets the confidence of the node.
+    The node starts knowing nothing, and nothing has to be configured for a particular experiment. The differences are:
+
+    - **The action is the policy.** These episodes have no ``action``: the policy that was executed is their
+      ``parent_policy``. The node writes it as the action of the episode, with one value per policy seen so far (1 for the
+      executed one, 0 for the others), so the inputs of the learner are the perception and the policy.
+    - **A policy that is executed for the first time** gets a new input. The episodes already stored have 0 in it and the
+      network, if it has been trained, keeps its weights (those of the new input start at 0).
+    - **It learns from the start.** The learner is trained for the first time when the main buffer has ``min_samples``
+      episodes, and again every ``train_sample`` new ones, always with all the episodes of the main buffer.
+      (:class:`WorldModelLearned` waits until the main buffer is full.) Until the first training, and for a policy that has
+      never been executed, the prediction is the old perception.
+    - **The learner predicts the change** of the perception (``perception`` minus ``old_perception``), and the prediction
+      of the node is the old perception plus that change. The values that a policy does not change are then right from
+      the beginning, and the network only has to learn the effect of each policy.
+    - **The error of each value of the perception.** After every training the evaluator
+      (:class:`EvaluatorWorldModelPolicies`) measures on the test episodes, for each value of the perception, the error of
+      the predictions and how much of its changes they explain. It publishes both for the nodes that use the predictions
+      (see :class:`cognitive_nodes.novelty.PolicyNoveltyPerception`).
+    """
+    def __init__(self, name='world_model', class_name='cognitive_nodes.world_model.WorldModelLearnedPolicies', episodes_msg='core_interfaces.msg.Container', secondary_size=500, min_samples=200, episodes_queue=1000, learner_params=None, **params):
+        """
+        Constructor of the WorldModelLearnedPolicies class.
+
+        :param name: The name of the World Model instance.
+        :type name: str
+        :param class_name: The name of the World Model class.
+        :type class_name: str
+        :param episodes_msg: Class name of the message type of the episodes topic, defaults to 'core_interfaces.msg.Container'.
+        :type episodes_msg: str
+        :param secondary_size: Maximum size of the secondary buffer (test samples), defaults to 500: the errors of each
+            value of the perception are measured with them.
+        :type secondary_size: int
+        :param min_samples: Episodes in the main buffer needed for the first training, defaults to 200.
+        :type min_samples: int
+        :param episodes_queue: Episodes that can wait while the learner is trained, defaults to 1000
+            (:class:`WorldModelLearned` keeps 10, and the rest are lost).
+        :type episodes_queue: int
+        :param learner_params: Parameters passed to the :class:`cognitive_nodes.deliberative_model.ANNLearner`. Its output is
+            linear unless they say otherwise (a change can be negative).
+        :type learner_params: dict
+        :param params: Additional parameters passed to :class:`WorldModelLearned` (``episodes_topic`` is required).
+        :type params: dict
+        """
+        learner_params = {"output_activation": "linear", **(learner_params or {})}
+        super().__init__(name, class_name, episodes_msg=episodes_msg, secondary_size=secondary_size, learner_params=learner_params, **params)
+        # The same subscription with a longer queue: the episodes that arrive during a training wait for it to finish
+        self.destroy_subscription(self.episode_subscription)
+        self.episode_subscription = self.create_subscription(class_from_classname(episodes_msg), self.episodes_topic, self.episode_callback, int(episodes_queue), callback_group=self.cbgroup_server)
+        self.min_samples = int(min_samples)
+        self.policies = []    # Policies seen in the episodes, in the order of their inputs
+        self.trainings = 0
+        # The evaluator of WorldModelLearned is replaced by the one that also measures the error of each value
+        self.destroy_publisher(self.confidence_evaluator.prediction_error_publisher)
+        self.confidence_evaluator = EvaluatorWorldModelPolicies(self, self.learner, self.episodic_buffer)
+        if self.learner.configured:
+            # A network loaded from a file (``model_file``) is of no use: the policies of its inputs are not known
+            self.get_logger().warning("World model: the network of model_file is ignored, because the policies of its inputs are not known.")
+            self.learner.configured = False
+
+    def policy_action(self, policy, perception):
+        """
+        The action of an episode in which a policy is executed: one value per known policy, 1 for the executed one.
+
+        :param policy: Name of the policy. It must be a known one (see :meth:`add_policy`).
+        :type policy: str
+        :param perception: Perception in which it is executed, which gives the number of rows and the timestamps.
+        :type perception: core.container.Container
+        :return: The action.
+        :rtype: core.container.Container
+        """
+        _, timestamps = perception.read_numpy()
+        values = np.zeros((len(perception), len(self.policies)))
+        values[:, self.policies.index(policy)] = 1.0
+        action = Container("action", max_size=len(perception), container_type="action", labels=list(self.policies))
+        action.push(values, src_labels=list(self.policies), timestamps=np.asarray(timestamps))
+        return action
+
+    def add_policy(self, policy):
+        """
+        Adds an input for a policy that has been executed for the first time. The episodes already stored get 0 in it
+        (they executed another policy) and the network, if it exists, keeps its weights: those of the new input are 0.
+
+        :param policy: Name of the policy.
+        :type policy: str
+        """
+        self.policies.append(policy)
+        buffer = self.episodic_buffer
+        if buffer.main_buffer is not None:
+            label = f"action:{policy}"
+            for container in (buffer.main_buffer, buffer.secondary_buffer):
+                # A push without samples: it only adds the label to the container
+                container.push(np.zeros((0, 1)), src_labels=[label], timestamps=np.zeros(0), extend_labels=True, allow_missing=True, fill_value=0.0)
+            buffer.input_labels.append(label)
+        if self.learner.configured:
+            old_weights = {key: value.clone() for key, value in self.learner.get_weights().items()}
+            self.learner.configure_model(self.learner.input_length + 1, self.learner.output_length)
+            weights = {}
+            for key, value in self.learner.get_weights().items():
+                if value.shape == old_weights[key].shape:
+                    weights[key] = old_weights[key]
+                else:   # The weights of the inputs: one more column
+                    weights[key] = value.clone().zero_()
+                    weights[key][:, :old_weights[key].shape[1]] = old_weights[key]
+            self.learner.set_weights(weights)
+            self.get_logger().info(f"World model: new input for the policy {policy} ({len(self.policies)} policies)")
+
+    def old_values(self, inputs):
+        """
+        The old value of each output (``perception:<x>`` -> ``old_perception:<x>``) in some inputs of the learner.
+
+        :param inputs: Inputs, one row per sample.
+        :type inputs: numpy.ndarray
+        :return: The old perceptions, with the columns in the order of the outputs.
+        :rtype: numpy.ndarray
+        """
+        labels = self.episodic_buffer.input_labels
+        return inputs[:, [labels.index(label.replace("perception:", "old_perception:", 1)) for label in self.episodic_buffer.output_labels]]
+
+    def train(self):
+        """
+        Trains the learner with all the episodes of the main buffer, and then measures its error on the test episodes.
+        """
+        buffer = self.episodic_buffer
+        x_train, y_train = buffer.get_train_samples(shuffle=True)
+        start = time.monotonic()
+        self.learner.train(x_train, y_train - self.old_values(x_train), validation_split=self.validation_split, verbose=0)
+        buffer.reset_new_sample_count(main=True, secondary=False)
+        self.trainings += 1
+        if buffer.secondary_size > 0:
+            self.confidence_evaluator.evaluate()
+            self.confidence_evaluator.publish_prediction_error()
+            buffer.reset_new_sample_count(main=False, secondary=True)
+        self.get_logger().info(
+            f"World model: training {self.trainings} with {len(x_train)} episodes of {len(self.policies)} policies in {time.monotonic() - start:.1f} s, "
+            f"error on {buffer.secondary_size} test episodes: {self.confidence_evaluator.prediction_error:.4f}"
+        )
+
+    def predict(self, input_episodes: Episode) -> Episode:
+        """
+        Predicts the perception after executing the policy of the episode (``parent_policy``) in each of its old perceptions.
+
+        :param input_episodes: Episode with the old perceptions (one per row) and the policy in ``parent_policy``.
+        :type input_episodes: Episode
+        :return: Episode with the predicted perceptions (one row per input row). They are the old perceptions if the
+            learner has not been trained yet or the policy has never been executed.
+        :rtype: Episode
+        """
+        old_perception = input_episodes.old_perception
+        policy = input_episodes.parent_policy
+        if not old_perception or policy not in self.policies or not self.learner.configured:
+            return Episode(perception=old_perception)   # Nothing is known: the perception is not expected to change
+        input_episodes.action = self.policy_action(policy, old_perception)
+        inputs = self.episodic_buffer.input_episodes_to_matrix(input_episodes)
+        predicted = self.old_values(inputs) + self.learner.call(inputs)
+        return self.episodic_buffer.matrix_to_output_episodes(predicted)
+
+    def episode_callback(self, msg):
+        """
+        Callback for the episode subscription: the episode, with its policy as the action, goes to the episodic buffer, and
+        the learner is trained if there are enough new episodes (see the class documentation). Episodes without a policy or
+        without both perceptions, and those of the resets of the world (``reset_world``), are ignored.
+
+        :param msg: The episode message received.
+        :type msg: core_interfaces.msg.Container
+        """
+        episode = container_msg_to_episode(msg)
+        policy = episode.parent_policy
+        if not policy or policy == "reset_world" or not episode.old_perception or not episode.perception:
+            return
+        if policy not in self.policies:
+            self.add_policy(policy)
+        episode.action = self.policy_action(policy, episode.old_perception)
+        buffer = self.episodic_buffer
+        buffer.add_episode(episode)
+        if buffer.main_size >= self.min_samples:
+            if not self.learner.configured or (self.retrain and buffer.new_sample_count_main >= self.train_sample):
+                self.train()
+        # With every episode, so that a node that starts to listen later has them
+        self.confidence_evaluator.publish_values()
+
+
 class EvaluatorWorldModel(Evaluator):
     """
     EvaluatorWorldModel class: Evaluates the world model based on its predictions on the test samples of the episodic buffer.
@@ -264,6 +456,83 @@ class EvaluatorWorldModel(Evaluator):
 
 
     
+
+
+class EvaluatorWorldModelPolicies(EvaluatorWorldModel):
+    """
+    EvaluatorWorldModelPolicies class: the evaluator of :class:`WorldModelLearnedPolicies`. As
+    :class:`EvaluatorWorldModel`, it measures the error of the predictions on the test episodes of the buffer (the mean
+    absolute error, which sets the confidence of the node). It also measures, for each value of the perception:
+
+    - **Its error**: the absolute error that ``error_quantile`` of the predictions of that value do not exceed. A
+      difference smaller than this in a prediction cannot be told from an error of the model.
+    - **Its predictability**: the fraction of its changes that the model explains, ``1 - error / change``, where both are
+      summed over the test episodes (the error of the prediction, and the change of the value in the episode, which is
+      the error of predicting that nothing changes). It is 1 if the changes are predicted exactly, 0 if predicting them
+      is no better than predicting no change, and NaN for a value that never changes.
+
+    They are published in ``world_model/<name>/prediction_error_values`` and ``world_model/<name>/predictability``
+    (:class:`core_interfaces.msg.Container`: one row, with a column per value of the perception).
+    """
+    def __init__(self, node, learner, buffer, error_quantile=0.95, **params):
+        """
+        Constructor of the EvaluatorWorldModelPolicies class.
+
+        :param node: The World Model that uses this evaluator.
+        :type node: WorldModelLearnedPolicies
+        :param learner: The learner to evaluate.
+        :type learner: cognitive_nodes.deliberative_model.ANNLearner
+        :param buffer: Episodic buffer to use.
+        :type buffer: EpisodicBuffer
+        :param error_quantile: Fraction of the predictions of a value whose error is within the error published for it, defaults to 0.95.
+        :type error_quantile: float
+        :param params: Additional keyword parameters passed to :class:`EvaluatorWorldModel`.
+        :type params: dict
+        """
+        super().__init__(node, learner, buffer, **params)
+        self.error_quantile = float(error_quantile)
+        self.labels = []
+        self.values_error = None
+        self.predictability = None
+        self.values_error_publisher = self.node.create_publisher(ContainerMsg, f"world_model/{self.node.name}/prediction_error_values", 1)
+        self.predictability_publisher = self.node.create_publisher(ContainerMsg, f"world_model/{self.node.name}/predictability", 1)
+
+    def evaluate(self):
+        """
+        Measures the error of the world model on the test samples of the episodic buffer: the mean absolute error, which
+        updates the confidence of the node, and the error and the predictability of each value of the perception.
+        """
+        x_test, y_test = self.buffer.get_test_samples()
+        if len(x_test) == 0 or not self.learner.configured:
+            return
+        old = self.node.old_values(x_test)
+        error = np.abs(old + self.learner.call(x_test) - y_test)
+        change = np.abs(y_test - old).sum(axis=0)
+        self.labels = [label.split(":", 1)[1] for label in self.buffer.output_labels]
+        self.prediction_error = float(error.mean())
+        self.values_error = np.quantile(error, self.error_quantile, axis=0)
+        self.predictability = np.where(change > 0, np.clip(1.0 - error.sum(axis=0) / np.maximum(change, 1e-12), 0.0, 1.0), np.nan)
+        self.calculate_metacognitive_parameters()
+
+    def publish_prediction_error(self):
+        """
+        Publishes the prediction error of the world model, and the error and the predictability of each value of the perception.
+        """
+        super().publish_prediction_error()
+        self.publish_values()
+
+    def publish_values(self):
+        """
+        Publishes the error and the predictability of each value of the perception, as last measured (nothing, if they
+        have not been measured yet).
+        """
+        if self.values_error is None:
+            return
+        timestamp = self.node.get_clock().now().nanoseconds / 1e9
+        for name, values, publisher in (("prediction_error_values", self.values_error, self.values_error_publisher), ("predictability", self.predictability, self.predictability_publisher)):
+            container = Container(name, max_size=1, container_type=name, labels=self.labels)
+            container.push(values[None, :], src_labels=self.labels, timestamps=timestamp)
+            publisher.publish(container.to_msg())
 
 
 class Sim2DWorldModel(WorldModel):
