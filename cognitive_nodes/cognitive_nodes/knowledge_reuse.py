@@ -14,6 +14,7 @@ Outside of ROS (when ``rclpy`` or the interfaces cannot be imported) the module 
 
 import argparse
 import asyncio
+import csv
 from collections import defaultdict
 from pathlib import Path
 
@@ -1373,7 +1374,93 @@ def _load_mature_pnodes(fixture_dir, logger):
     return models
 
 
-async def comparison_main_async(fixture_dir, max_points=25, min_points=4):
+def _write_error_diagnostics(
+    output_path,
+    candidate_pairs,
+    spaces,
+    mature_pnodes,
+):
+    """Write per-sample errors and class/feature summaries.
+
+    The summaries are generated for fixture models.
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fields = (
+        "candidate_goal",
+        "source_goal",
+        "source_pnode",
+        "target_pnode",
+        "sample_index",
+        "confidence",
+        "expected_activation",
+        "glass:is_shaken",
+        "predicted_activation",
+        "squared_error",
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=fields, delimiter="\t")
+        writer.writeheader()
+        for candidate in candidate_pairs:
+            target_name = candidate["candidate_pnode"]
+            target_space = spaces[target_name]
+            data = target_space.read()
+            confidence = (
+                data.sel(features=["confidence"]).values.reshape(-1)
+            )
+            expected = np.clip((confidence + 1.0) / 2.0, 0.0, 1.0)
+            shaken = (
+                data.sel(features=["glass:is_shaken"]).values.reshape(-1)
+            )
+            source_name = candidate["pnode"]
+            predictions = mature_pnodes[source_name].get_probability(
+                target_space
+            ).reshape(-1)
+            errors = np.square(predictions - expected)
+            for index, (target, activation, error) in enumerate(
+                zip(expected, predictions, errors)
+            ):
+                writer.writerow(
+                    {
+                        "candidate_goal": candidate["candidate_goal"],
+                        "source_goal": candidate["goal"],
+                        "source_pnode": source_name,
+                        "target_pnode": target_name,
+                        "sample_index": index,
+                        "confidence": confidence[index],
+                        "expected_activation": target,
+                        "glass:is_shaken": shaken[index],
+                        "predicted_activation": activation,
+                        "squared_error": error,
+                    }
+                )
+
+            print(
+                f"Error breakdown for {source_name} on {target_name}: "
+                f"MSE={float(errors.mean()):.9f}"
+            )
+            groups = {
+                "positive": confidence > 0,
+                "negative": confidence < 0,
+                "glass:is_shaken=0": shaken == 0,
+                "glass:is_shaken=1": shaken == 1,
+            }
+            for group_name, mask in groups.items():
+                if np.any(mask):
+                    print(
+                        f"  {group_name}: n={int(mask.sum())}, "
+                        f"MSE={float(errors[mask].mean()):.9f}, "
+                        f"mean_prediction="
+                        f"{float(predictions[mask].mean()):.9f}"
+                    )
+
+
+async def comparison_main_async(
+    fixture_dir,
+    max_points=25,
+    min_points=4,
+    diagnostics_output=None,
+):
     """Run the ROS-free P-Node comparison and instruction-generation test."""
     fixture_dir = Path(fixture_dir)
     with (fixture_dir / "neighbors_full_test.yaml").open(encoding="utf-8") as fixture:
@@ -1403,6 +1490,19 @@ async def comparison_main_async(fixture_dir, max_points=25, min_points=4):
         for chains in test.goal_chains.values()
         for goal in chains["goals"]
     }
+    if diagnostics_output is not None:
+        candidate_pairs = [
+            candidate
+            for candidate in test._find_candidates(candidate_goals)
+            if candidate["candidate_pnode"] in spaces
+            and candidate["pnode"] in mature_pnodes
+        ]
+        _write_error_diagnostics(
+            diagnostics_output,
+            candidate_pairs,
+            spaces,
+            mature_pnodes,
+        )
     result = await test.compare(candidate_goals)
     print(f"Loaded mature P-Nodes: {len(mature_pnodes)}")
     print(f"Loaded candidate spaces: {len(spaces)}")
@@ -1423,8 +1523,20 @@ def comparison_main():
     )
     parser.add_argument("--max-points", type=int, default=25)
     parser.add_argument("--min-points", type=int, default=4)
+    parser.add_argument(
+        "--diagnostics-output",
+        type=Path,
+        help="Write per-sample prediction errors and print class breakdowns.",
+    )
     args = parser.parse_args()
-    asyncio.run(comparison_main_async(args.fixture_dir, args.max_points, args.min_points))
+    asyncio.run(
+        comparison_main_async(
+            args.fixture_dir,
+            args.max_points,
+            args.min_points,
+            args.diagnostics_output,
+        )
+    )
 
 
 async def policy_execution_dry_run_async(instructions_path, output_path=None):

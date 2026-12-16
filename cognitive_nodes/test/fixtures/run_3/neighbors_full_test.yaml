@@ -1,0 +1,77 @@
+CNode:
+  cnode_client_0_33__goal_2__place_glass:
+    neighbors:
+    - name: client_0_33
+      node_type: WorldModel
+    - name: pnode_client_0_33__goal_2__place_glass
+      node_type: PNode
+    - name: goal_2
+      node_type: Goal
+  cnode_client_0_67__goal_0__place_glass:
+    neighbors:
+    - name: client_0_67
+      node_type: WorldModel
+    - name: pnode_client_0_67__goal_0__place_glass
+      node_type: PNode
+    - name: goal_0
+      node_type: Goal
+  cnode_client_0_98__goal_4__place_glass:
+    neighbors:
+    - name: client_0_98
+      node_type: WorldModel
+    - name: pnode_client_0_98__goal_4__place_glass
+      node_type: PNode
+    - name: goal_4
+      node_type: Goal
+Goal:
+  goal_0:
+    neighbors:
+    - name: serve_the_drink_drive
+      node_type: Drive
+    - name: client_0_67
+      node_type: WorldModel
+  goal_0_subgoal_1:
+    neighbors:
+    - name: goal_0
+      node_type: Goal
+  goal_0_subgoal_2:
+    neighbors:
+    - name: goal_0_subgoal_1
+      node_type: Goal
+  goal_0_subgoal_3:
+    neighbors:
+    - name: goal_0_subgoal_2
+      node_type: Goal
+  goal_2:
+    neighbors:
+    - name: serve_the_drink_drive
+      node_type: Drive
+    - name: client_0_33
+      node_type: WorldModel
+  goal_2_subgoal_1:
+    neighbors:
+    - name: goal_2
+      node_type: Goal
+  goal_2_subgoal_2:
+    neighbors:
+    - name: goal_2_subgoal_1
+      node_type: Goal
+  goal_2_subgoal_3:
+    neighbors:
+    - name: goal_2_subgoal_2
+      node_type: Goal
+  goal_4:
+    neighbors:
+    - name: serve_the_drink_drive
+      node_type: Drive
+    - name: client_0_98
+      node_type: WorldModel
+Policy:
+  place_glass:
+    neighbors:
+    - name: cnode_client_0_33__goal_2__place_glass
+      node_type: CNode
+    - name: cnode_client_0_67__goal_0__place_glass
+      node_type: CNode
+    - name: cnode_client_0_98__goal_4__place_glass
+      node_type: CNode

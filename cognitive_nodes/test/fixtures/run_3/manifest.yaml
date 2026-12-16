@@ -1,0 +1,23 @@
+comparison_iteration: 124958
+recorded_mse:
+  pnode_client_0_33__goal_2__place_glass: 0.073167
+  pnode_client_0_67__goal_0__place_glass: 0.048775
+models:
+  pnode_client_0_33__goal_2__place_glass:
+    source: /home/efallash/bartender_results/run_3/models_save_0/pnode_client_0_33__goal_2__place_glass_iter_145684.pth
+    checkpoint_iteration: 145684
+  pnode_client_0_67__goal_0__place_glass:
+    source: /home/efallash/bartender_results/run_3/models_save_0/pnode_client_0_67__goal_0__place_glass_iter_145684.pth
+    checkpoint_iteration: 145684
+candidate_points:
+  source_file: /home/efallash/bartender_results/run_3/pnodes_content_0.txt
+  source_pnode: pnode_client_0_67__goal_0__place_glass_dup_0
+  filter: client:id == 0.98, first 164 matching rows in file order
+  target_pnode: pnode_client_0_98__goal_4__place_glass
+  rows: 164
+  positive: 8
+  negative: 156
+  glass_is_shaken:
+    positive_zero: 8
+    negative_zero: 140
+    negative_one: 16
